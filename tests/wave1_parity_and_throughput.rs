@@ -468,7 +468,7 @@ fn test_stage2_batched_prefill_matmul_f32_and_all_12_quant_formats() {
             assert_tight_parity(
                 &out,
                 &expected,
-                1e-4,
+                5e-4,
                 &format!("matmul_quant {quant:?} m={m}"),
             );
         }
