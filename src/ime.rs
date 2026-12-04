@@ -394,6 +394,14 @@ pub fn has_ime() -> bool {
     vlen_bytes() == 128
 }
 
+/// Returns `true` when batch size `m` (`M >= 4`) justifies `8x16` `XSMTVDotII` (`smt.vmadot`)
+/// tile packing on an `A100` core, keeping `M = 1` (`m < 4`) decode directly on RVV GEMV.
+#[must_use]
+#[inline]
+pub fn should_use_ime_for_batch(m: usize) -> bool {
+    m >= 4 && has_ime()
+}
+
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
 pub(crate) fn is_vlen_1024() -> bool {
@@ -581,6 +589,28 @@ pub fn gemm_i8_vector<F>(
     VECTOR_DOT_CALLS.fetch_add(calls, Ordering::Relaxed);
 }
 
+/// Compile-time lookup table mapping a packed base-3 `TQ1_0` byte to 5 signed trits in `{-1, 0, +1}`.
+pub static TQ1_LUT: [[i8; 5]; 256] = {
+    let mut table = [[0_i8; 5]; 256];
+    let mut b = 0_usize;
+    while b < 256 {
+        let mut cur = b;
+        let mut j = 0_usize;
+        while j < 5 {
+            let rem = match cur % 3 {
+                0 => 0_i8,
+                1 => 1_i8,
+                _ => 2_i8,
+            };
+            table[b][j] = rem - 1;
+            cur /= 3;
+            j += 1;
+        }
+        b += 1;
+    }
+    table
+};
+
 /// Unpacks a 54-byte `TQ1_0` block into 256 `i8` values in `{-1, 0, +1}`.
 ///
 /// # Block Layout
@@ -588,7 +618,7 @@ pub fn gemm_i8_vector<F>(
 /// - `block[2..53]`: 51 bytes containing 255 packed base-3 ternary values (5 values per byte, $3^5 = 243$).
 /// - `block[53]`: 1 byte containing the 256th ternary value.
 ///
-/// Each base-3 trit $t \in \{0, 1, 2\}$ is mapped to $t - 1 \in \{-1, 0, +1\}$.
+/// Each base-3 trit $t \in \{0, 1, 2\}$ is mapped to $t - 1 \in \{-1, 0, +1\}$ via [`TQ1_LUT`].
 ///
 /// Returns the finite dequantization scale factor `f32`.
 #[must_use]
@@ -599,26 +629,11 @@ pub fn unpack_tq1_0_block_i8(
     let d_bits = u16::from_le_bytes([block[0], block[1]]);
     let scale = crate::f16_to_f32_finite(d_bits);
 
-    for i in 0..51 {
-        let mut b = block[2 + i];
+    for (i, &byte) in block[2..53].iter().enumerate() {
         let base = i * 5;
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "modulo 3 minus 1 yields {-1, 0, 1}"
-        )]
-        for j in 0..5 {
-            out[base + j] = ((b % 3) as i8) - 1;
-            b /= 3;
-        }
+        out[base..base + 5].copy_from_slice(&TQ1_LUT[usize::from(byte)]);
     }
-
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "modulo 3 minus 1 yields {-1, 0, 1}"
-    )]
-    {
-        out[255] = ((block[53] % 3) as i8) - 1;
-    }
+    out[255] = TQ1_LUT[usize::from(block[53])][0];
 
     scale
 }

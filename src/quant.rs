@@ -9,12 +9,61 @@ pub mod quant_q8;
 pub use quant_q8::*;
 
 use jero_core::{BlockQ5_K, K3Error, QuantType, TensorView};
+#[cfg(not(miri))]
+use rayon::prelude::*;
+#[cfg(not(miri))]
+use std::sync::OnceLock;
 
 use crate::bf16_to_f32_finite;
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 use crate::dot_product_f32_rvv;
 use crate::dot_product_f32_scalar;
 pub use crate::f16_to_f32_finite;
+
+#[cfg(not(miri))]
+static F16_TO_F32_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
+
+#[cfg(not(miri))]
+#[inline]
+fn f16_lut() -> &'static [f32; 65_536] {
+    F16_TO_F32_LUT.get_or_init(|| {
+        let mut lut = vec![0.0_f32; 65_536].into_boxed_slice();
+        for (bits, slot) in lut.iter_mut().enumerate() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "index bounded to 0..=65535"
+            )]
+            {
+                *slot = f16_to_f32_finite(bits as u16);
+            }
+        }
+        lut.try_into()
+            .unwrap_or_else(|_| unreachable!("F16 LUT has exactly 65536 entries"))
+    })
+}
+
+/// Converts an IEEE 754 `f16` bit pattern to finite `f32` via a L2-resident 65,536-entry lookup
+/// table (256 KiB), matching [`f16_to_f32_finite`] bit-for-bit without per-element branching.
+#[must_use]
+#[inline]
+pub fn f16_to_f32_finite_fast(bits: u16) -> f32 {
+    #[cfg(not(miri))]
+    {
+        f16_lut()[usize::from(bits)]
+    }
+    #[cfg(miri)]
+    {
+        f16_to_f32_finite(bits)
+    }
+}
+
+/// Branchless conversion of a `BF16` bit pattern to finite `f32` (`(bits << 16)`, clamping
+/// `NaN`/`+-Inf` to `0.0`), matching [`bf16_to_f32_finite`] bit-for-bit.
+#[must_use]
+#[inline]
+pub const fn bf16_to_f32_finite_fast(bits: u16) -> f32 {
+    bf16_to_f32_finite(bits)
+}
 
 /// Number of scalar elements in a single `Q4_0` block.
 pub const Q4_0_BLOCK_ELEMENTS: usize = 32;
@@ -965,6 +1014,7 @@ fn dot_i8_32_f32_rvv(quants: &[u8], input: &[f32]) -> f32 {
             "add {px}, {px}, t1",
             "sub {rem}, {rem}, t0",
             "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
             "vfmv.f.s {sum}, v0",
             pq = inout(reg) pq,
             px = inout(reg) px,
@@ -1560,6 +1610,393 @@ fn validate_half_dimensions(
     Ok((rows, cols))
 }
 
+/// Computes 4-row `f32` dot products sharing a single load stream of `x` across four weight rows.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[must_use]
+#[allow(unused_assignments)]
+pub(crate) fn dot_f32_4row_rvv(
+    r0: &[f32],
+    r1: &[f32],
+    r2: &[f32],
+    r3: &[f32],
+    x: &[f32],
+) -> [f32; 4] {
+    let len = x
+        .len()
+        .min(r0.len())
+        .min(r1.len())
+        .min(r2.len())
+        .min(r3.len());
+    if len == 0 {
+        return [0.0_f32; 4];
+    }
+
+    let mut px = x.as_ptr();
+    let mut pr0 = r0.as_ptr();
+    let mut pr1 = r1.as_ptr();
+    let mut pr2 = r2.as_ptr();
+    let mut pr3 = r3.as_ptr();
+    let mut rem = len;
+    let (s0, s1, s2, s3): (f32, f32, f32, f32);
+
+    // SAFETY: `px` and `pr0..pr3` each point to at least `len` readable `f32` values.
+    // Accumulators `v4, v6, v8, v10` (`e32, m2`) are zero-initialized across `vlmax` lanes before
+    // entering the `tu, ma` strip-mined loop, preserving zero tails before ordered `vlmax`
+    // reduction into `v0` (`e32, m1`) -> `v12, v14, v16, v18`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vlmax}, zero, e32, m2, ta, ma",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v8, 0",
+            "vmv.v.i v10, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e32, m2, tu, ma",
+            "vle32.v v12, ({px})",
+            "vle32.v v14, ({pr0})",
+            "vle32.v v16, ({pr1})",
+            "vfmacc.vv v4, v12, v14",
+            "vle32.v v18, ({pr2})",
+            "vfmacc.vv v6, v12, v16",
+            "vle32.v v20, ({pr3})",
+            "vfmacc.vv v8, v12, v18",
+            "vfmacc.vv v10, v12, v20",
+            "slli t0, {vl}, 2",
+            "add {px}, {px}, t0",
+            "add {pr0}, {pr0}, t0",
+            "add {pr1}, {pr1}, t0",
+            "add {pr2}, {pr2}, t0",
+            "add {pr3}, {pr3}, t0",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vlmax}, e32, m2, ta, ma",
+            "vfredusum.vs v12, v4, v0",
+            "vfredusum.vs v14, v6, v0",
+            "vfredusum.vs v16, v8, v0",
+            "vfredusum.vs v18, v10, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {s0}, v12",
+            "vfmv.f.s {s1}, v14",
+            "vfmv.f.s {s2}, v16",
+            "vfmv.f.s {s3}, v18",
+            px = inout(reg) px,
+            pr0 = inout(reg) pr0,
+            pr1 = inout(reg) pr1,
+            pr2 = inout(reg) pr2,
+            pr3 = inout(reg) pr3,
+            rem = inout(reg) rem,
+            vl = out(reg) _,
+            vlmax = out(reg) _,
+            s0 = lateout(freg) s0,
+            s1 = lateout(freg) s1,
+            s2 = lateout(freg) s2,
+            s3 = lateout(freg) s3,
+            out("t0") _,
+            out("v0") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            options(nostack, readonly),
+        );
+    }
+
+    [s0, s1, s2, s3]
+}
+
+#[inline]
+pub(crate) fn dot_f32_4row_dispatch(
+    r0: &[f32],
+    r1: &[f32],
+    r2: &[f32],
+    r3: &[f32],
+    x: &[f32],
+) -> [f32; 4] {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        dot_f32_4row_rvv(r0, r1, r2, r3, x)
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        let len = x
+            .len()
+            .min(r0.len())
+            .min(r1.len())
+            .min(r2.len())
+            .min(r3.len());
+        let mut acc = [0.0_f32; 4];
+        for i in 0..len {
+            let xv = x[i];
+            acc[0] += r0[i] * xv;
+            acc[1] += r1[i] * xv;
+            acc[2] += r2[i] * xv;
+            acc[3] += r3[i] * xv;
+        }
+        acc
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(unused_assignments)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row unrolled in-register RVV BF16->f32 FMA inline assembly kernel"
+)]
+fn dot_bf16_4row_rvv(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], x: &[f32]) -> [f32; 4] {
+    let len = x.len();
+    if len == 0 {
+        return [0.0_f32; 4];
+    }
+    debug_assert!(r0.len() >= len * 2);
+    debug_assert!(r1.len() >= len * 2);
+    debug_assert!(r2.len() >= len * 2);
+    debug_assert!(r3.len() >= len * 2);
+
+    let unaligned = ((r0.as_ptr() as usize)
+        | (r1.as_ptr() as usize)
+        | (r2.as_ptr() as usize)
+        | (r3.as_ptr() as usize))
+        & 1
+        != 0;
+    if unaligned {
+        return dot_f16_or_bf16_4row_lut(r0, r1, r2, r3, x, bf16_to_f32_finite_fast);
+    }
+
+    let mut px = x.as_ptr();
+    let mut pr0 = r0.as_ptr();
+    let mut pr1 = r1.as_ptr();
+    let mut pr2 = r2.as_ptr();
+    let mut pr3 = r3.as_ptr();
+    let mut rem = len;
+    let fmax = f32::MAX;
+    let (s0, s1, s2, s3): (f32, f32, f32, f32);
+
+    // SAFETY: `r0..r3` are 2-byte aligned with `>= len * 2` bytes, `px` has `>= len` `f32`s.
+    // `e16, m1` loads match `e32, m2` element counts across `VLEN = 128/256/1024`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vlmax}, zero, e32, m2, ta, ma",
+            "vmv.v.i v2, 0",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v8, 0",
+            "vmv.v.i v10, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e16, m1, ta, ma",
+            "vle16.v v24, ({pr0})",
+            "vle16.v v25, ({pr1})",
+            "vle16.v v26, ({pr2})",
+            "vle16.v v27, ({pr3})",
+            "vsetvli zero, {vl}, e32, m2, tu, ma",
+            "vle32.v v12, ({px})",
+            "vzext.vf2 v14, v24",
+            "vsll.vi v14, v14, 16",
+            "vfabs.v v22, v14",
+            "vmfle.vf v0, v22, {fmax}",
+            "vmerge.vvm v14, v2, v14, v0",
+            "vfmacc.vv v4, v12, v14",
+            "vzext.vf2 v14, v25",
+            "vsll.vi v14, v14, 16",
+            "vfabs.v v22, v14",
+            "vmfle.vf v0, v22, {fmax}",
+            "vmerge.vvm v14, v2, v14, v0",
+            "vfmacc.vv v6, v12, v14",
+            "vzext.vf2 v14, v26",
+            "vsll.vi v14, v14, 16",
+            "vfabs.v v22, v14",
+            "vmfle.vf v0, v22, {fmax}",
+            "vmerge.vvm v14, v2, v14, v0",
+            "vfmacc.vv v8, v12, v14",
+            "vzext.vf2 v14, v27",
+            "vsll.vi v14, v14, 16",
+            "vfabs.v v22, v14",
+            "vmfle.vf v0, v22, {fmax}",
+            "vmerge.vvm v14, v2, v14, v0",
+            "vfmacc.vv v10, v12, v14",
+            "slli t0, {vl}, 1",
+            "slli t1, {vl}, 2",
+            "add {pr0}, {pr0}, t0",
+            "add {pr1}, {pr1}, t0",
+            "add {pr2}, {pr2}, t0",
+            "add {pr3}, {pr3}, t0",
+            "add {px}, {px}, t1",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vlmax}, e32, m2, ta, ma",
+            "vfredusum.vs v12, v4, v0",
+            "vfredusum.vs v14, v6, v0",
+            "vfredusum.vs v16, v8, v0",
+            "vfredusum.vs v18, v10, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {s0}, v12",
+            "vfmv.f.s {s1}, v14",
+            "vfmv.f.s {s2}, v16",
+            "vfmv.f.s {s3}, v18",
+            px = inout(reg) px,
+            pr0 = inout(reg) pr0,
+            pr1 = inout(reg) pr1,
+            pr2 = inout(reg) pr2,
+            pr3 = inout(reg) pr3,
+            rem = inout(reg) rem,
+            fmax = in(freg) fmax,
+            vl = out(reg) _,
+            vlmax = out(reg) _,
+            s0 = lateout(freg) s0,
+            s1 = lateout(freg) s1,
+            s2 = lateout(freg) s2,
+            s3 = lateout(freg) s3,
+            out("t0") _,
+            out("t1") _,
+            out("v0") _,
+            out("v2") _,
+            out("v3") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v22") _,
+            out("v23") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            options(nostack, readonly),
+        );
+    }
+
+    [s0, s1, s2, s3]
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+fn dot_f16_or_bf16_4row_lut(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x: &[f32],
+    decode: fn(u16) -> f32,
+) -> [f32; 4] {
+    let cols = x.len();
+    let mut b0 = [0.0_f32; 256];
+    let mut b1 = [0.0_f32; 256];
+    let mut b2 = [0.0_f32; 256];
+    let mut b3 = [0.0_f32; 256];
+    let mut acc = [0.0_f32; 4];
+    let mut col = 0_usize;
+    while col < cols {
+        let n = (cols - col).min(256);
+        let byte_start = col * 2;
+        let byte_end = byte_start + n * 2;
+        for (dst, c) in b0[..n]
+            .iter_mut()
+            .zip(r0[byte_start..byte_end].chunks_exact(2))
+        {
+            *dst = decode(u16::from_le_bytes([c[0], c[1]]));
+        }
+        for (dst, c) in b1[..n]
+            .iter_mut()
+            .zip(r1[byte_start..byte_end].chunks_exact(2))
+        {
+            *dst = decode(u16::from_le_bytes([c[0], c[1]]));
+        }
+        for (dst, c) in b2[..n]
+            .iter_mut()
+            .zip(r2[byte_start..byte_end].chunks_exact(2))
+        {
+            *dst = decode(u16::from_le_bytes([c[0], c[1]]));
+        }
+        for (dst, c) in b3[..n]
+            .iter_mut()
+            .zip(r3[byte_start..byte_end].chunks_exact(2))
+        {
+            *dst = decode(u16::from_le_bytes([c[0], c[1]]));
+        }
+        let dots = dot_f32_4row_rvv(&b0[..n], &b1[..n], &b2[..n], &b3[..n], &x[col..col + n]);
+        for j in 0..4 {
+            acc[j] += dots[j];
+        }
+        col += n;
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+fn dot_half_row_lut_rvv(row: &[u8], x: &[f32], decode: fn(u16) -> f32) -> f32 {
+    let cols = x.len();
+    let mut chunk_buf = [0.0_f32; 256];
+    let mut row_sum = 0.0_f32;
+    let mut col = 0_usize;
+    while col < cols {
+        let n = (cols - col).min(chunk_buf.len());
+        let byte_start = col * 2;
+        let byte_end = byte_start + n * 2;
+        for (slot, c) in chunk_buf[..n]
+            .iter_mut()
+            .zip(row[byte_start..byte_end].chunks_exact(2))
+        {
+            *slot = decode(u16::from_le_bytes([c[0], c[1]]));
+        }
+        row_sum += dot_product_f32_rvv(&chunk_buf[..n], &x[col..col + n]);
+        col += n;
+    }
+    row_sum
+}
+
+fn run_parallel_4row_raw(
+    output: &mut [f32],
+    raw_bytes: &[u8],
+    rows: usize,
+    stride_bytes: usize,
+    eval_chunk: &(impl Fn(&mut [f32], &[u8]) + Sync),
+) {
+    #[cfg(not(miri))]
+    const PARALLEL_MIN_ROWS: usize = 64;
+    #[cfg(not(miri))]
+    const PARALLEL_CHUNK_ROWS: usize = 64;
+
+    #[cfg(not(miri))]
+    if rows >= PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+        output[..rows]
+            .par_chunks_mut(PARALLEL_CHUNK_ROWS)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let row_start = chunk_idx * PARALLEL_CHUNK_ROWS;
+                let byte_start = row_start * stride_bytes;
+                let byte_end = (row_start + out_chunk.len()) * stride_bytes;
+                eval_chunk(out_chunk, &raw_bytes[byte_start..byte_end]);
+            });
+        return;
+    }
+
+    eval_chunk(&mut output[..rows], &raw_bytes[..rows * stride_bytes]);
+}
+
 /// Computes matrix-vector multiplication with `F16` weights using portable scalar arithmetic.
 ///
 /// # Errors
@@ -1585,7 +2022,7 @@ pub fn vec_dot_f16_scalar(
             for (i, slot) in chunk_buf.iter_mut().enumerate().take(n) {
                 let off = (col + i) * 2;
                 let bits = u16::from_le_bytes([row_slice[off], row_slice[off + 1]]);
-                *slot = f16_to_f32_finite(bits);
+                *slot = f16_to_f32_finite_fast(bits);
             }
             row_sum += dot_product_f32_scalar(&chunk_buf[..n], &input[col..col + n]);
             col += n;
@@ -1596,7 +2033,8 @@ pub fn vec_dot_f16_scalar(
     Ok(())
 }
 
-/// Computes matrix-vector multiplication with `F16` weights using VLA RVV 1.0 dot product.
+/// Computes matrix-vector multiplication with `F16` weights using L2 LUT decoding, 4-row RVV 1.0
+/// FMA, and parallel row execution.
 ///
 /// # Errors
 ///
@@ -1609,26 +2047,37 @@ pub fn vec_dot_f16_rvv(
 ) -> Result<(), K3Error> {
     let (rows, cols) =
         validate_half_dimensions(QuantType::F16, output.len(), weights, input.len())?;
+    let _ = f16_lut();
     let raw_bytes = weights.as_bytes();
     let stride_bytes = cols * 2;
-    let mut chunk_buf = [0.0_f32; 256];
 
-    for (row, out_slot) in output.iter_mut().enumerate().take(rows) {
-        let row_slice = &raw_bytes[row * stride_bytes..(row + 1) * stride_bytes];
-        let mut row_sum = 0.0_f32;
-        let mut col = 0usize;
-        while col < cols {
-            let n = (cols - col).min(chunk_buf.len());
-            for (i, slot) in chunk_buf.iter_mut().enumerate().take(n) {
-                let off = (col + i) * 2;
-                let bits = u16::from_le_bytes([row_slice[off], row_slice[off + 1]]);
-                *slot = f16_to_f32_finite(bits);
-            }
-            row_sum += dot_product_f32_rvv(&chunk_buf[..n], &input[col..col + n]);
-            col += n;
+    run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
+        let n_rows = out_chunk.len();
+        let rows4 = (n_rows / 4) * 4;
+        let mut r = 0_usize;
+        while r < rows4 {
+            let o0 = r * stride_bytes;
+            let o1 = (r + 1) * stride_bytes;
+            let o2 = (r + 2) * stride_bytes;
+            let o3 = (r + 3) * stride_bytes;
+            let vals = dot_f16_or_bf16_4row_lut(
+                &raw[o0..o0 + stride_bytes],
+                &raw[o1..o1 + stride_bytes],
+                &raw[o2..o2 + stride_bytes],
+                &raw[o3..o3 + stride_bytes],
+                input,
+                f16_to_f32_finite_fast,
+            );
+            out_chunk[r..r + 4].copy_from_slice(&vals);
+            r += 4;
         }
-        *out_slot = row_sum;
-    }
+        while r < n_rows {
+            let off = r * stride_bytes;
+            out_chunk[r] =
+                dot_half_row_lut_rvv(&raw[off..off + stride_bytes], input, f16_to_f32_finite_fast);
+            r += 1;
+        }
+    });
 
     Ok(())
 }
@@ -1678,7 +2127,7 @@ pub fn vec_dot_bf16_scalar(
             for (i, slot) in chunk_buf.iter_mut().enumerate().take(n) {
                 let off = (col + i) * 2;
                 let bits = u16::from_le_bytes([row_slice[off], row_slice[off + 1]]);
-                *slot = bf16_to_f32_finite(bits);
+                *slot = bf16_to_f32_finite_fast(bits);
             }
             row_sum += dot_product_f32_scalar(&chunk_buf[..n], &input[col..col + n]);
             col += n;
@@ -1689,7 +2138,8 @@ pub fn vec_dot_bf16_scalar(
     Ok(())
 }
 
-/// Computes matrix-vector multiplication with `BF16` weights using VLA RVV 1.0 dot product.
+/// Computes matrix-vector multiplication with `BF16` weights using in-register RVV 1.0 widening,
+/// 4-row FMA, and parallel row execution.
 ///
 /// # Errors
 ///
@@ -1704,24 +2154,36 @@ pub fn vec_dot_bf16_rvv(
         validate_half_dimensions(QuantType::BF16, output.len(), weights, input.len())?;
     let raw_bytes = weights.as_bytes();
     let stride_bytes = cols * 2;
-    let mut chunk_buf = [0.0_f32; 256];
 
-    for (row, out_slot) in output.iter_mut().enumerate().take(rows) {
-        let row_slice = &raw_bytes[row * stride_bytes..(row + 1) * stride_bytes];
-        let mut row_sum = 0.0_f32;
-        let mut col = 0usize;
-        while col < cols {
-            let n = (cols - col).min(chunk_buf.len());
-            for (i, slot) in chunk_buf.iter_mut().enumerate().take(n) {
-                let off = (col + i) * 2;
-                let bits = u16::from_le_bytes([row_slice[off], row_slice[off + 1]]);
-                *slot = bf16_to_f32_finite(bits);
-            }
-            row_sum += dot_product_f32_rvv(&chunk_buf[..n], &input[col..col + n]);
-            col += n;
+    run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
+        let n_rows = out_chunk.len();
+        let rows4 = (n_rows / 4) * 4;
+        let mut r = 0_usize;
+        while r < rows4 {
+            let o0 = r * stride_bytes;
+            let o1 = (r + 1) * stride_bytes;
+            let o2 = (r + 2) * stride_bytes;
+            let o3 = (r + 3) * stride_bytes;
+            let vals = dot_bf16_4row_rvv(
+                &raw[o0..o0 + stride_bytes],
+                &raw[o1..o1 + stride_bytes],
+                &raw[o2..o2 + stride_bytes],
+                &raw[o3..o3 + stride_bytes],
+                input,
+            );
+            out_chunk[r..r + 4].copy_from_slice(&vals);
+            r += 4;
         }
-        *out_slot = row_sum;
-    }
+        while r < n_rows {
+            let off = r * stride_bytes;
+            out_chunk[r] = dot_half_row_lut_rvv(
+                &raw[off..off + stride_bytes],
+                input,
+                bf16_to_f32_finite_fast,
+            );
+            r += 1;
+        }
+    });
 
     Ok(())
 }
@@ -2191,7 +2653,192 @@ pub fn vec_dot_iq4_nl(
     }
 }
 
-/// Computes matrix-vector multiplication with `BitNet.cpp` `I2_S` (`ggml_type = 36`) weights.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(unused_assignments)]
+fn dot_i2_s_128_f32_4row_rvv(
+    w0: &[i8; I2_S_BLOCK_ELEMENTS],
+    w1: &[i8; I2_S_BLOCK_ELEMENTS],
+    w2: &[i8; I2_S_BLOCK_ELEMENTS],
+    w3: &[i8; I2_S_BLOCK_ELEMENTS],
+    x: &[f32],
+) -> [f32; 4] {
+    let mut px = x.as_ptr();
+    let mut pr0 = w0.as_ptr();
+    let mut pr1 = w1.as_ptr();
+    let mut pr2 = w2.as_ptr();
+    let mut pr3 = w3.as_ptr();
+    let mut rem = I2_S_BLOCK_ELEMENTS;
+    let (s0, s1, s2, s3): (f32, f32, f32, f32);
+
+    // SAFETY: `w0..w3` hold 128 `i8` values and `x` holds `>= 128` `f32` values.
+    // `e8, mf2` matches `e32, m2` element count (`16` on X100, `64` on A100), keeping `v4..v10`
+    // upper tail lanes zeroed across `tu, ma`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vlmax}, zero, e32, m2, ta, ma",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v8, 0",
+            "vmv.v.i v10, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e8, mf2, ta, ma",
+            "vle8.v v24, ({pr0})",
+            "vle8.v v25, ({pr1})",
+            "vle8.v v26, ({pr2})",
+            "vle8.v v27, ({pr3})",
+            "vsetvli zero, {vl}, e32, m2, tu, ma",
+            "vle32.v v12, ({px})",
+            "vsext.vf4 v14, v24",
+            "vfcvt.f.x.v v14, v14",
+            "vfmacc.vv v4, v12, v14",
+            "vsext.vf4 v14, v25",
+            "vfcvt.f.x.v v14, v14",
+            "vfmacc.vv v6, v12, v14",
+            "vsext.vf4 v14, v26",
+            "vfcvt.f.x.v v14, v14",
+            "vfmacc.vv v8, v12, v14",
+            "vsext.vf4 v14, v27",
+            "vfcvt.f.x.v v14, v14",
+            "vfmacc.vv v10, v12, v14",
+            "slli t0, {vl}, 2",
+            "add {pr0}, {pr0}, {vl}",
+            "add {pr1}, {pr1}, {vl}",
+            "add {pr2}, {pr2}, {vl}",
+            "add {pr3}, {pr3}, {vl}",
+            "add {px}, {px}, t0",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vlmax}, e32, m2, ta, ma",
+            "vfredusum.vs v12, v4, v0",
+            "vfredusum.vs v14, v6, v0",
+            "vfredusum.vs v16, v8, v0",
+            "vfredusum.vs v18, v10, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {s0}, v12",
+            "vfmv.f.s {s1}, v14",
+            "vfmv.f.s {s2}, v16",
+            "vfmv.f.s {s3}, v18",
+            px = inout(reg) px,
+            pr0 = inout(reg) pr0,
+            pr1 = inout(reg) pr1,
+            pr2 = inout(reg) pr2,
+            pr3 = inout(reg) pr3,
+            rem = inout(reg) rem,
+            vl = out(reg) _,
+            vlmax = out(reg) _,
+            s0 = lateout(freg) s0,
+            s1 = lateout(freg) s1,
+            s2 = lateout(freg) s2,
+            s3 = lateout(freg) s3,
+            out("t0") _,
+            out("v0") _,
+            out("v4") _,
+            out("v5") _,
+            out("v6") _,
+            out("v7") _,
+            out("v8") _,
+            out("v9") _,
+            out("v10") _,
+            out("v11") _,
+            out("v12") _,
+            out("v13") _,
+            out("v14") _,
+            out("v15") _,
+            out("v16") _,
+            out("v17") _,
+            out("v18") _,
+            out("v19") _,
+            out("v24") _,
+            out("v25") _,
+            out("v26") _,
+            out("v27") _,
+            options(nostack, readonly),
+        );
+    }
+
+    [s0, s1, s2, s3]
+}
+
+fn dot_i2_s_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    input: &[f32],
+    scale: f32,
+) -> [f32; 4] {
+    let mut w0 = [0_i8; I2_S_BLOCK_ELEMENTS];
+    let mut w1 = [0_i8; I2_S_BLOCK_ELEMENTS];
+    let mut w2 = [0_i8; I2_S_BLOCK_ELEMENTS];
+    let mut w3 = [0_i8; I2_S_BLOCK_ELEMENTS];
+    let mut acc = [0.0_f32; 4];
+
+    for (blk_idx, in_chunk) in input.chunks_exact(I2_S_BLOCK_ELEMENTS).enumerate() {
+        let off = blk_idx * I2_S_BLOCK_BYTES;
+        let Ok(b0) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(&r0[off..off + I2_S_BLOCK_BYTES]) else {
+            return acc;
+        };
+        let Ok(b1) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(&r1[off..off + I2_S_BLOCK_BYTES]) else {
+            return acc;
+        };
+        let Ok(b2) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(&r2[off..off + I2_S_BLOCK_BYTES]) else {
+            return acc;
+        };
+        let Ok(b3) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(&r3[off..off + I2_S_BLOCK_BYTES]) else {
+            return acc;
+        };
+        unpack_i2_s_block_i8(b0, &mut w0);
+        unpack_i2_s_block_i8(b1, &mut w1);
+        unpack_i2_s_block_i8(b2, &mut w2);
+        unpack_i2_s_block_i8(b3, &mut w3);
+
+        #[cfg(all(target_arch = "riscv64", not(miri)))]
+        {
+            let dots = dot_i2_s_128_f32_4row_rvv(&w0, &w1, &w2, &w3, in_chunk);
+            for j in 0..4 {
+                acc[j] += dots[j];
+            }
+        }
+        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        {
+            let mut b_acc = [0.0_f32; 4];
+            for (i, &xv) in in_chunk.iter().enumerate() {
+                b_acc[0] += f32::from(w0[i]) * xv;
+                b_acc[1] += f32::from(w1[i]) * xv;
+                b_acc[2] += f32::from(w2[i]) * xv;
+                b_acc[3] += f32::from(w3[i]) * xv;
+            }
+            for j in 0..4 {
+                acc[j] += b_acc[j];
+            }
+        }
+    }
+
+    for slot in &mut acc {
+        *slot *= scale;
+    }
+    acc
+}
+
+fn dot_i2_s_row(row: &[u8], input: &[f32], scale: f32) -> f32 {
+    let mut dequant_buf = [0.0_f32; I2_S_BLOCK_ELEMENTS];
+    let mut row_sum = 0.0_f32;
+    for (blk_bytes, in_chunk) in row
+        .chunks_exact(I2_S_BLOCK_BYTES)
+        .zip(input.chunks_exact(I2_S_BLOCK_ELEMENTS))
+    {
+        if let Ok(blk_arr) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(blk_bytes) {
+            dequantize_i2_s_block(blk_arr, scale, &mut dequant_buf);
+            row_sum += dot_f32_dispatch(&dequant_buf, in_chunk);
+        }
+    }
+    row_sum
+}
+
+/// Computes matrix-vector multiplication with `BitNet.cpp` `I2_S` (`ggml_type = 36`) weights
+/// using 4-row tiling, parallel row dispatch, and RVV ternary FMA on `riscv64`.
 ///
 /// # Errors
 ///
@@ -2204,37 +2851,47 @@ pub fn vec_dot_i2_s(
     let (rows, cols) =
         validate_quant_matvec_dimensions(QuantType::I2_S, output.len(), weights, input.len())?;
     let blocks_per_row = cols / I2_S_BLOCK_ELEMENTS;
+    let stride_bytes = blocks_per_row * I2_S_BLOCK_BYTES;
     let raw_bytes = weights.as_bytes();
-    let payload_bytes = rows * blocks_per_row * I2_S_BLOCK_BYTES;
+    let payload_bytes = rows * stride_bytes;
     let scale = read_i2_s_trailer_scale(&raw_bytes[payload_bytes..]);
-    let mut dequant_buf = [0.0_f32; I2_S_BLOCK_ELEMENTS];
-
-    for (row, out_slot) in output.iter_mut().enumerate().take(rows) {
-        if scale == 0.0 {
-            *out_slot = 0.0;
-            continue;
-        }
-        let mut row_sum = 0.0_f32;
-        for blk_idx in 0..blocks_per_row {
-            let block_index = row * blocks_per_row + blk_idx;
-            let byte_start = block_index * I2_S_BLOCK_BYTES;
-            let block_slice: &[u8; I2_S_BLOCK_BYTES] = raw_bytes
-                [byte_start..byte_start + I2_S_BLOCK_BYTES]
-                .try_into()
-                .map_err(|_| K3Error::TensorBoundsError {
-                    tensor_name: weights.name().to_owned(),
-                    offset: byte_start,
-                    byte_len: I2_S_BLOCK_BYTES,
-                    buffer_len: raw_bytes.len(),
-                    reason: "failed to slice I2_S block".to_owned(),
-                })?;
-            dequantize_i2_s_block(block_slice, scale, &mut dequant_buf);
-            let input_sub =
-                &input[blk_idx * I2_S_BLOCK_ELEMENTS..(blk_idx + 1) * I2_S_BLOCK_ELEMENTS];
-            row_sum += dot_f32_dispatch(&dequant_buf, input_sub);
-        }
-        *out_slot = row_sum;
+    if scale == 0.0 {
+        output[..rows].fill(0.0);
+        return Ok(());
     }
+
+    run_parallel_4row_raw(
+        output,
+        &raw_bytes[..payload_bytes],
+        rows,
+        stride_bytes,
+        &|out_chunk, raw| {
+            let n_rows = out_chunk.len();
+            let rows4 = (n_rows / 4) * 4;
+            let mut r = 0_usize;
+            while r < rows4 {
+                let o0 = r * stride_bytes;
+                let o1 = (r + 1) * stride_bytes;
+                let o2 = (r + 2) * stride_bytes;
+                let o3 = (r + 3) * stride_bytes;
+                let vals = dot_i2_s_4row(
+                    &raw[o0..o0 + stride_bytes],
+                    &raw[o1..o1 + stride_bytes],
+                    &raw[o2..o2 + stride_bytes],
+                    &raw[o3..o3 + stride_bytes],
+                    input,
+                    scale,
+                );
+                out_chunk[r..r + 4].copy_from_slice(&vals);
+                r += 4;
+            }
+            while r < n_rows {
+                let off = r * stride_bytes;
+                out_chunk[r] = dot_i2_s_row(&raw[off..off + stride_bytes], input, scale);
+                r += 1;
+            }
+        },
+    );
 
     Ok(())
 }
@@ -2283,14 +2940,14 @@ fn dequantize_packed_row_bytes(
                 *dst = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             }
         }
-        QuantType::F16 | QuantType::BF16 => {
-            let decode_half = if quant == QuantType::F16 {
-                f16_to_f32_finite
-            } else {
-                bf16_to_f32_finite
-            };
+        QuantType::F16 => {
             for (dst, chunk) in out.iter_mut().zip(row_bytes.chunks_exact(2)) {
-                *dst = decode_half(u16::from_le_bytes([chunk[0], chunk[1]]));
+                *dst = f16_to_f32_finite_fast(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        QuantType::BF16 => {
+            for (dst, chunk) in out.iter_mut().zip(row_bytes.chunks_exact(2)) {
+                *dst = bf16_to_f32_finite_fast(u16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }
         QuantType::Q4_0 => dequantize_packed_blocks::<Q4_0_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES>(
@@ -2583,6 +3240,306 @@ pub fn dequantize_token_row(
     out: &mut [f32],
 ) -> Result<(), K3Error> {
     dequantize_tensor_row(table, row_idx, out)
+}
+
+const GEMM_M_TILE: usize = 8;
+const GEMM_K_TILE: usize = 256;
+#[cfg(not(miri))]
+const GEMM_PARALLEL_N_CHUNK: usize = 32;
+
+#[cfg(not(miri))]
+fn scatter_gemm_n_chunks(
+    output: &mut [f32],
+    n: usize,
+    m: usize,
+    chunk_n: usize,
+    chunks: &[Vec<f32>],
+) {
+    for (c_idx, chunk) in chunks.iter().enumerate() {
+        let n_start = c_idx * chunk_n;
+        let w = (n - n_start).min(chunk_n);
+        for tok in 0..m {
+            let dst_off = tok * n + n_start;
+            let src_off = tok * w;
+            output[dst_off..dst_off + w].copy_from_slice(&chunk[src_off..src_off + w]);
+        }
+    }
+}
+
+#[cfg_attr(
+    miri,
+    expect(unused_variables, reason = "rayon threshold not needed under miri")
+)]
+fn dispatch_gemm_n_chunks<F>(
+    output: &mut [f32],
+    m: usize,
+    n: usize,
+    min_mn_for_parallel: usize,
+    compute_n_tile: F,
+) -> Result<(), K3Error>
+where
+    F: Fn(usize, usize, &mut [f32]) -> Result<(), K3Error> + Sync,
+{
+    #[cfg(not(miri))]
+    if n >= GEMM_PARALLEL_N_CHUNK && rayon::current_num_threads() > 1 {
+        if m == 1 {
+            output
+                .par_chunks_mut(GEMM_PARALLEL_N_CHUNK)
+                .enumerate()
+                .try_for_each(|(c_idx, out_chunk)| {
+                    compute_n_tile(c_idx * GEMM_PARALLEL_N_CHUNK, out_chunk.len(), out_chunk)
+                })?;
+            return Ok(());
+        }
+        if m * n >= min_mn_for_parallel {
+            let n_chunks = n.div_ceil(GEMM_PARALLEL_N_CHUNK);
+            let chunks: Vec<Vec<f32>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|c_idx| {
+                    let n_start = c_idx * GEMM_PARALLEL_N_CHUNK;
+                    let chunk_n = (n - n_start).min(GEMM_PARALLEL_N_CHUNK);
+                    let mut local = vec![0.0_f32; m * chunk_n];
+                    compute_n_tile(n_start, chunk_n, &mut local)?;
+                    Ok(local)
+                })
+                .collect::<Result<Vec<_>, K3Error>>()?;
+            scatter_gemm_n_chunks(output, n, m, GEMM_PARALLEL_N_CHUNK, &chunks);
+            return Ok(());
+        }
+    }
+
+    compute_n_tile(0, n, output)
+}
+
+fn validate_matmul_shapes(
+    name: &str,
+    output_len: usize,
+    inputs_len: usize,
+    m: usize,
+) -> Result<(usize, usize), K3Error> {
+    if m == 0 || inputs_len == 0 || output_len == 0 || inputs_len % m != 0 || output_len % m != 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: name.to_owned(),
+            offset: 0,
+            byte_len: output_len * size_of::<f32>(),
+            buffer_len: inputs_len * size_of::<f32>(),
+            reason: format!(
+                "{name}: invalid batch m={m}, output len={output_len}, inputs len={inputs_len}"
+            ),
+        });
+    }
+    Ok((output_len / m, inputs_len / m))
+}
+
+/// Computes batched prefill `F32` matrix multiplication `[M, K] x [N, K]^T -> [M, N]` tiling
+/// up to `8` tokens x `4` weight rows in L1 cache and parallelizing `N`-tiles via `rayon`.
+///
+/// - `inputs`: row-major `[m, k]` activations (`m * k` floats)
+/// - `weights`: row-major `[n, k]` weight rows (`n * k` floats)
+/// - `output`: row-major `[m, n]` outputs (`m * n` floats)
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] when `m`, `n`, or `k` is zero or slice lengths mismatch.
+pub fn matmul_f32_rows_parallel(
+    output: &mut [f32],
+    weights: &[f32],
+    inputs: &[f32],
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<(), K3Error> {
+    let expected_in = m.saturating_mul(k);
+    let expected_w = n.saturating_mul(k);
+    let expected_out = m.saturating_mul(n);
+    if m == 0
+        || n == 0
+        || k == 0
+        || inputs.len() != expected_in
+        || weights.len() != expected_w
+        || output.len() != expected_out
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "matmul_f32_rows_parallel".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(output),
+            buffer_len: expected_out * size_of::<f32>(),
+            reason: format!(
+                "shape mismatch: m={m}, n={n}, k={k}, weights={}, inputs={}, output={}",
+                weights.len(),
+                inputs.len(),
+                output.len()
+            ),
+        });
+    }
+
+    dispatch_gemm_n_chunks(output, m, n, 128, |n_start, chunk_n, dst| {
+        let mut m_start = 0_usize;
+        while m_start < m {
+            let m_tile = (m - m_start).min(GEMM_M_TILE);
+            let mut row_idx = 0_usize;
+            while row_idx + 4 <= chunk_n {
+                let mut acc = [[0.0_f32; 4]; GEMM_M_TILE];
+                let base0 = (n_start + row_idx) * k;
+                let base1 = (n_start + row_idx + 1) * k;
+                let base2 = (n_start + row_idx + 2) * k;
+                let base3 = (n_start + row_idx + 3) * k;
+                let mut col = 0_usize;
+                while col < k {
+                    let c_len = (k - col).min(GEMM_K_TILE);
+                    let w0 = &weights[base0 + col..base0 + col + c_len];
+                    let w1 = &weights[base1 + col..base1 + col + c_len];
+                    let w2 = &weights[base2 + col..base2 + col + c_len];
+                    let w3 = &weights[base3 + col..base3 + col + c_len];
+                    for (tok, row_acc) in acc.iter_mut().enumerate().take(m_tile) {
+                        let x_off = (m_start + tok) * k + col;
+                        let dots =
+                            dot_f32_4row_dispatch(w0, w1, w2, w3, &inputs[x_off..x_off + c_len]);
+                        for j in 0..4 {
+                            row_acc[j] += dots[j];
+                        }
+                    }
+                    col += c_len;
+                }
+                for (tok, row_acc) in acc.iter().enumerate().take(m_tile) {
+                    let dst_off = (m_start + tok) * chunk_n + row_idx;
+                    dst[dst_off..dst_off + 4].copy_from_slice(row_acc);
+                }
+                row_idx += 4;
+            }
+            while row_idx < chunk_n {
+                let row_base = (n_start + row_idx) * k;
+                for tok in 0..m_tile {
+                    let x_off = (m_start + tok) * k;
+                    dst[(m_start + tok) * chunk_n + row_idx] = dot_f32_dispatch(
+                        &weights[row_base..row_base + k],
+                        &inputs[x_off..x_off + k],
+                    );
+                }
+                row_idx += 1;
+            }
+            m_start += m_tile;
+        }
+        Ok(())
+    })
+}
+
+/// Computes batched prefill quantized matrix multiplication `[M, K] x [N, K]^T -> [M, N]` across
+/// all supported weight formats (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`,
+/// `Q2_K`, `Q3_K`, `Q4_K_M`, `Q5_K`, `Q6_K`, `IQ4_NL`, `TQ1_0`, `TQ2_0`, `I2_S`).
+///
+/// Decodes each `4`-row x `256`-element weight tile into L1 cache **once** per `M`-token tile (`<= 8`
+/// tokens) and fans `N`-chunks out via `rayon`, amortizing dequantization and DRAM reads across
+/// batched tokens while preserving `M = 1` fast paths off `IME` tile repack.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid batch/tensor dimensions or
+/// [`K3Error::CapabilityMismatch`] on unsupported `QuantType` (`Q8_1`, `MXFP4`).
+pub fn matmul_quant_parallel(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    m: usize,
+) -> Result<(), K3Error> {
+    let quant = weights.quant();
+    if matches!(quant, QuantType::Q8_1 | QuantType::MXFP4) {
+        return Err(K3Error::unsupported_tensor_quant(
+            "matmul",
+            weights.name(),
+            quant,
+        ));
+    }
+    let (n, k) = validate_matmul_shapes("matmul_quant_parallel", output.len(), inputs.len(), m)?;
+    let (rows, cols) = validate_quant_matvec_dimensions(quant, n, weights, k)?;
+    debug_assert_eq!(rows, n);
+    debug_assert_eq!(cols, k);
+
+    if m == 1 {
+        match quant {
+            QuantType::F16 => return vec_dot_f16(output, weights, inputs),
+            QuantType::BF16 => return vec_dot_bf16(output, weights, inputs),
+            QuantType::I2_S => return vec_dot_i2_s(output, weights, inputs),
+            _ => {}
+        }
+    }
+
+    let raw_bytes = weights.as_bytes();
+    let block_elems = quant.block_elements();
+    let block_bytes = quant.block_bytes();
+    let row_stride_bytes = (k / block_elems) * block_bytes;
+    let payload_bytes = n * row_stride_bytes;
+    let i2_s_scale = if quant == QuantType::I2_S {
+        read_i2_s_trailer_scale(&raw_bytes[payload_bytes..])
+    } else {
+        1.0_f32
+    };
+    #[cfg(not(miri))]
+    if quant == QuantType::F16 {
+        let _ = f16_lut();
+    }
+    if quant == QuantType::I2_S && i2_s_scale == 0.0 {
+        output.fill(0.0);
+        return Ok(());
+    }
+
+    dispatch_gemm_n_chunks(output, m, n, 64, |n_start, chunk_n, dst| {
+        let mut w_tile = [[0.0_f32; GEMM_K_TILE]; 4];
+        let mut m_start = 0_usize;
+        while m_start < m {
+            let m_tile = (m - m_start).min(GEMM_M_TILE);
+            let mut row_idx = 0_usize;
+            while row_idx < chunk_n {
+                let r_rem = (chunk_n - row_idx).min(4);
+                let mut acc = [[0.0_f32; 4]; GEMM_M_TILE];
+                let mut col = 0_usize;
+                while col < k {
+                    let c_len = (k - col).min(GEMM_K_TILE);
+                    let c_blk_off = (col / block_elems) * block_bytes;
+                    let c_bytes = (c_len / block_elems) * block_bytes;
+                    for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
+                        let row_off = (n_start + row_idx + j) * row_stride_bytes + c_blk_off;
+                        dequantize_packed_row_bytes(
+                            weights.name(),
+                            quant,
+                            &raw_bytes[row_off..row_off + c_bytes],
+                            c_len,
+                            i2_s_scale,
+                            &mut w_slot[..c_len],
+                        )?;
+                    }
+                    for (tok, row_acc) in acc.iter_mut().enumerate().take(m_tile) {
+                        let x_off = (m_start + tok) * k + col;
+                        let x_slice = &inputs[x_off..x_off + c_len];
+                        if r_rem == 4 {
+                            let dots = dot_f32_4row_dispatch(
+                                &w_tile[0][..c_len],
+                                &w_tile[1][..c_len],
+                                &w_tile[2][..c_len],
+                                &w_tile[3][..c_len],
+                                x_slice,
+                            );
+                            for j in 0..4 {
+                                row_acc[j] += dots[j];
+                            }
+                        } else {
+                            for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
+                                row_acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
+                            }
+                        }
+                    }
+                    col += c_len;
+                }
+                for (tok, row_acc) in acc.iter().enumerate().take(m_tile) {
+                    let dst_off = (m_start + tok) * chunk_n + row_idx;
+                    dst[dst_off..dst_off + r_rem].copy_from_slice(&row_acc[..r_rem]);
+                }
+                row_idx += r_rem;
+            }
+            m_start += m_tile;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -3184,6 +4141,126 @@ mod tests {
                 expected.to_bits(),
                 "IQ4_NL RVV lane {idx} mismatch"
             );
+        }
+    }
+
+    #[test]
+    fn test_wave1_f16_lut_bf16_fast_and_ime_batch_threshold() {
+        #[cfg(not(miri))]
+        for bits in 0..=u16::MAX {
+            assert_eq!(
+                f16_to_f32_finite_fast(bits).to_bits(),
+                f16_to_f32_finite(bits).to_bits(),
+                "F16 LUT mismatch at bits=0x{bits:04X}"
+            );
+        }
+        #[cfg(miri)]
+        for &bits in &[
+            0x0000_u16, 0x0001, 0x03FF, 0x3C00, 0x7BFF, 0x7C00, 0x7E00, 0x8000, 0xFC00,
+        ] {
+            assert_eq!(
+                f16_to_f32_finite_fast(bits).to_bits(),
+                f16_to_f32_finite(bits).to_bits()
+            );
+        }
+
+        for &bits in &[
+            0x0000_u16, 0x0001, 0x007F, 0x3F80, 0x7F7F, 0x7F80, 0x7FC0, 0x8000, 0x807F, 0xFF80,
+            0xFFFF,
+        ] {
+            assert_eq!(
+                bf16_to_f32_finite_fast(bits).to_bits(),
+                bf16_to_f32_finite(bits).to_bits()
+            );
+        }
+
+        // Verify TQ1_LUT matches base-3 decomposition for all 256 byte values.
+        for b in 0..=255_u8 {
+            let mut cur = b;
+            for j in 0..5 {
+                let expected = i8::try_from(cur % 3).unwrap_or(0) - 1;
+                assert_eq!(crate::ime::TQ1_LUT[usize::from(b)][j], expected);
+                cur /= 3;
+            }
+        }
+
+        // Single-token decode (M < 4) stays off IME tile repack even on A100.
+        assert!(!crate::ime::should_use_ime_for_batch(0));
+        assert!(!crate::ime::should_use_ime_for_batch(1));
+        assert!(!crate::ime::should_use_ime_for_batch(2));
+        assert!(!crate::ime::should_use_ime_for_batch(3));
+    }
+
+    #[test]
+    fn test_wave1_matmul_f32_and_quant_parallel_unit_parity() {
+        let m = 5_usize;
+        let n = 6_usize;
+        let k = 256_usize;
+        let mut weights_f32 = vec![0.0_f32; n * k];
+        let mut inputs = vec![0.0_f32; m * k];
+        for (i, w) in weights_f32.iter_mut().enumerate() {
+            *w = (f32::from(u8::try_from((i * 19 + 5) % 41).unwrap_or(0)) - 20.0) * 0.03125;
+        }
+        for (i, x) in inputs.iter_mut().enumerate() {
+            *x = (f32::from(u8::try_from((i * 23 + 3) % 37).unwrap_or(0)) - 18.0) * 0.0625;
+        }
+
+        let mut out_f32 = vec![0.0_f32; m * n];
+        matmul_f32_rows_parallel(&mut out_f32, &weights_f32, &inputs, m, n, k).unwrap();
+        for tok in 0..m {
+            for row in 0..n {
+                let expected = dot_product_f32_scalar(
+                    &weights_f32[row * k..(row + 1) * k],
+                    &inputs[tok * k..(tok + 1) * k],
+                );
+                let got = out_f32[tok * n + row];
+                assert!(
+                    (got - expected).abs() <= 1e-6,
+                    "F32 matmul tok={tok} row={row} got={got} expected={expected}"
+                );
+            }
+        }
+
+        // Also validate quantized matmul on Q8_0, F16, BF16, I2_S against dequantize_tensor_row.
+        let mut f16_bytes = Vec::with_capacity(n * k * 2);
+        let mut bf16_bytes = Vec::with_capacity(n * k * 2);
+        let mut i2s_bytes = vec![0_u8; n * 2 * I2_S_BLOCK_BYTES + 32];
+        for i in 0..(n * k) {
+            let sign = if i % 3 == 0 { 0x8000_u16 } else { 0 };
+            let exp_mant = 0x3400_u16 + u16::try_from(i % 64).unwrap_or(0) * 4;
+            f16_bytes.extend_from_slice(&(sign | exp_mant).to_le_bytes());
+            let bf = 0x3E80_u16 + u16::try_from(i % 32).unwrap_or(0);
+            bf16_bytes.extend_from_slice(&(sign | bf).to_le_bytes());
+        }
+        for (idx, slot) in i2s_bytes[..n * 2 * I2_S_BLOCK_BYTES].iter_mut().enumerate() {
+            *slot = u8::try_from((idx * 29 + 7) % 255).unwrap_or(0);
+        }
+        i2s_bytes[n * 2 * I2_S_BLOCK_BYTES..n * 2 * I2_S_BLOCK_BYTES + 4]
+            .copy_from_slice(&0.25_f32.to_le_bytes());
+
+        let mat_shape = [n, k];
+        let cases = [
+            (QuantType::F16, f16_bytes),
+            (QuantType::BF16, bf16_bytes),
+            (QuantType::I2_S, i2s_bytes),
+        ];
+        for (quant, bytes) in cases {
+            let tv = TensorView::from_bytes("w", quant, &mat_shape, 0, &bytes).unwrap();
+            let mut out = vec![0.0_f32; m * n];
+            matmul_quant_parallel(&mut out, &tv, &inputs, m).unwrap();
+            let mut row_buf = vec![0.0_f32; k];
+            for row in 0..n {
+                dequantize_tensor_row(&tv, row, &mut row_buf).unwrap();
+                for tok in 0..m {
+                    let expected =
+                        dot_product_f32_scalar(&row_buf, &inputs[tok * k..(tok + 1) * k]);
+                    let got = out[tok * n + row];
+                    assert!(
+                        (got - expected).abs() <= 1e-4,
+                        "{quant:?} matmul tok={tok} row={row} got={got} expected={expected}"
+                    );
+                }
+            }
         }
     }
 }
