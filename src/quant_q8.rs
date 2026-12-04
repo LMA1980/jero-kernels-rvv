@@ -2322,13 +2322,8 @@ fn dot_q6_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
 
 #[inline]
 fn unpack_tq1_0_lut(blk: &[u8], out: &mut [i8; TQ1_0_BLOCK_ELEMENTS]) -> f32 {
-    let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
-    for (i, &byte) in blk[2..53].iter().enumerate() {
-        let base = i * 5;
-        out[base..base + 5].copy_from_slice(&crate::ime::TQ1_LUT[usize::from(byte)]);
-    }
-    out[255] = crate::ime::TQ1_LUT[usize::from(blk[53])][0];
-    d
+    let blk_arr: &[u8; TQ1_0_BLOCK_BYTES] = blk.try_into().expect("54-byte TQ1_0 block");
+    crate::ime::unpack_tq1_0_block_i8(blk_arr, out)
 }
 
 #[inline]
@@ -3098,32 +3093,32 @@ fn dot_q6_k_q8_k_4row(
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
 fn dot_tq2_0_q8_k_block_rvv(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
-    let dw = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
+    let dw = f16_to_f32_finite(u16::from_le_bytes([w_blk[64], w_blk[65]]));
     if dw == 0.0 || x_blk.d == 0.0 {
         return 0.0;
     }
     let out_i32: i32;
-    let pw = w_blk[2..66].as_ptr();
+    let pw = w_blk[0..64].as_ptr();
     let px = x_blk.qs.as_ptr();
-    let grp = 4_usize;
-    let stride4 = 4_isize;
-    // SAFETY: `w_blk[2..66]` holds 64 packed 2-bit-trit bytes (`4 x 16B`) and `x_blk.qs` holds
-    // 256 `i8`s (`4 x 64B`); `vl = 16` at `e8,m1` -> `e16,m2` -> `e32,m1`; `vlse8.v` uses
-    // stride `4` to gather interleaved activation lanes matching `unpack_tq2_0_block_i8`.
+    let grp = 2_usize;
+    // SAFETY: `w_blk[0..64]` holds 64 packed 2-bit-trit bytes (`2 x 32B` halves, four 32-element
+    // bit-planes per half) and `x_blk.qs` holds 256 `i8`s (`2 x 128B`); `vl = 16` at `e8,m1` ->
+    // `e16,m2` -> `e32,m1` uses contiguous `vle8.v` loads matching `ggml-quants.c` `TQ2_0` layout.
     unsafe {
         core::arch::asm!(
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.v.i v1, 0",
             "2:",
+            // Half A: m = 0..16
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vle8.v v5, ({pw})",
-            "addi t0, {px}, 1",
-            "addi t1, {px}, 2",
-            "addi t2, {px}, 3",
-            "vlse8.v v16, ({px}), {st}",
-            "vlse8.v v17, (t0), {st}",
-            "vlse8.v v18, (t1), {st}",
-            "vlse8.v v19, (t2), {st}",
+            "addi t0, {px}, 32",
+            "addi t1, {px}, 64",
+            "addi t2, {px}, 96",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
+            "vle8.v v18, (t1)",
+            "vle8.v v19, (t2)",
             "vand.vi v6, v5, 3",
             "vadd.vi v6, v6, -1",
             "vwmul.vv v20, v6, v16",
@@ -3141,8 +3136,37 @@ fn dot_tq2_0_q8_k_block_rvv(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
             "vwmacc.vv v20, v6, v19",
             "vsetivli zero, 16, e16, m2, ta, ma",
             "vwredsum.vs v1, v20, v1",
-            "addi {pw}, {pw}, 16",
-            "addi {px}, {px}, 64",
+            // Half B: m = 16..32
+            "vsetivli zero, 16, e8, m1, ta, ma",
+            "addi t3, {pw}, 16",
+            "vle8.v v5, (t3)",
+            "addi t3, {px}, 16",
+            "addi t0, {px}, 48",
+            "addi t1, {px}, 80",
+            "addi t2, {px}, 112",
+            "vle8.v v16, (t3)",
+            "vle8.v v17, (t0)",
+            "vle8.v v18, (t1)",
+            "vle8.v v19, (t2)",
+            "vand.vi v6, v5, 3",
+            "vadd.vi v6, v6, -1",
+            "vwmul.vv v20, v6, v16",
+            "vsrl.vi v6, v5, 2",
+            "vand.vi v6, v6, 3",
+            "vadd.vi v6, v6, -1",
+            "vwmacc.vv v20, v6, v17",
+            "vsrl.vi v6, v5, 4",
+            "vand.vi v6, v6, 3",
+            "vadd.vi v6, v6, -1",
+            "vwmacc.vv v20, v6, v18",
+            "vsrl.vi v6, v5, 6",
+            "vand.vi v6, v6, 3",
+            "vadd.vi v6, v6, -1",
+            "vwmacc.vv v20, v6, v19",
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v1",
+            "addi {pw}, {pw}, 32",
+            "addi {px}, {px}, 128",
             "addi {grp}, {grp}, -1",
             "bnez {grp}, 2b",
             "vsetivli zero, 1, e32, m1, ta, ma",
@@ -3150,11 +3174,11 @@ fn dot_tq2_0_q8_k_block_rvv(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
             pw = inout(reg) pw => _,
             px = inout(reg) px => _,
             grp = inout(reg) grp => _,
-            st = in(reg) stride4,
             out = lateout(reg) out_i32,
             out("t0") _,
             out("t1") _,
             out("t2") _,
+            out("t3") _,
             out("v1") _,
             out("v5") _,
             out("v6") _,
@@ -4203,15 +4227,15 @@ mod tests {
         let mut wt2 = vec![0_u8; rows * TQ2_0_BLOCK_BYTES];
         for r in 0..rows {
             let b1 = &mut wt1[r * TQ1_0_BLOCK_BYTES..(r + 1) * TQ1_0_BLOCK_BYTES];
-            b1[0..2].copy_from_slice(&0x3400_u16.to_le_bytes());
-            for (idx, q) in b1[2..].iter_mut().enumerate() {
-                *q = u8::try_from((idx * 19 + r * 23) % 243).unwrap_or(0);
+            for (idx, q) in b1[..52].iter_mut().enumerate() {
+                *q = u8::try_from((idx * 19 + r * 23) % 256).unwrap_or(0);
             }
+            b1[52..54].copy_from_slice(&0x3400_u16.to_le_bytes());
             let b2 = &mut wt2[r * TQ2_0_BLOCK_BYTES..(r + 1) * TQ2_0_BLOCK_BYTES];
-            b2[0..2].copy_from_slice(&0x3400_u16.to_le_bytes());
-            for (idx, q) in b2[2..].iter_mut().enumerate() {
+            for (idx, q) in b2[..64].iter_mut().enumerate() {
                 *q = u8::try_from((idx * 13 + r * 31) % 256).unwrap_or(0);
             }
+            b2[64..66].copy_from_slice(&0x3400_u16.to_le_bytes());
         }
         let vt1 = TensorView::from_bytes("tq1", QuantType::TQ1_0, &shape, 0, &wt1).expect("vt1");
         let vt2 = TensorView::from_bytes("tq2", QuantType::TQ2_0, &shape, 0, &wt2).expect("vt2");
@@ -4375,13 +4399,12 @@ mod tests {
             q6k_b[0..128].fill(u8::try_from((row * 13 + 7) % 251).unwrap_or(0));
 
             let tq1_b = &mut raw_tq1[row * TQ1_0_BLOCK_BYTES..(row + 1) * TQ1_0_BLOCK_BYTES];
-            tq1_b[0..2].copy_from_slice(&d16);
-            tq1_b[2..53].fill(u8::try_from((row * 37 + 11) % 243).unwrap_or(0));
-            tq1_b[53] = u8::try_from(row % 3).unwrap_or(0);
+            tq1_b[..52].fill(u8::try_from((row * 37 + 11) % 256).unwrap_or(0));
+            tq1_b[52..54].copy_from_slice(&d16);
 
             let tq2_b = &mut raw_tq2[row * TQ2_0_BLOCK_BYTES..(row + 1) * TQ2_0_BLOCK_BYTES];
-            tq2_b[0..2].copy_from_slice(&d16);
-            tq2_b[2..66].fill(u8::try_from((row * 41 + 9) % 255).unwrap_or(0));
+            tq2_b[..64].fill(u8::try_from((row * 41 + 9) % 255).unwrap_or(0));
+            tq2_b[64..66].copy_from_slice(&d16);
 
             for b in 0..8 {
                 let idx = row * 8 + b;

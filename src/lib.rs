@@ -52,9 +52,9 @@ pub use embed::{
 pub use ime::tile_dot_rvv;
 pub use ime::{
     TQ1_0_BLOCK_BYTES, TQ1_0_BLOCK_ELEMENTS, TQ1_LUT, TQ2_0_BLOCK_BYTES, TQ2_0_BLOCK_ELEMENTS,
-    bitlinear_i8_ime, bitlinear_i8_rvv, convert_i2_s_blocks_to_tq2_0, has_ime,
-    pack_tiles_aligned128, should_use_ime_for_batch, unpack_tq1_0_block_i8, unpack_tq2_0_block_i8,
-    vlen_bytes,
+    bitlinear_i8_ime, bitlinear_i8_rvv, convert_i2_s_blocks_to_tq2_0, has_ime, is_ime_enabled,
+    pack_tiles_aligned128, set_ime_enabled, should_use_ime_for_batch, unpack_tq1_0_block_i8,
+    unpack_tq2_0_block_i8, vlen_bytes,
 };
 pub use machine::{
     AxisMlpWeights, TabPfnAttentionAxis, TabPfnAttentionShape, gelu_f32, gelu_f32_scalar,

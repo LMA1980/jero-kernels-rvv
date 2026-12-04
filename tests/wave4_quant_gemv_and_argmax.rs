@@ -200,10 +200,10 @@ fn fill_tq1_0_bytes(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
     for r in 0..rows {
         for b in 0..blocks {
             let off = (r * blocks + b) * TQ1_0_BLOCK_BYTES;
-            raw[off..off + 2].copy_from_slice(&0x3400_u16.to_le_bytes());
-            for idx in 2..TQ1_0_BLOCK_BYTES {
-                raw[off + idx] = ((lcg_next(&mut s) >> 32) % 243) as u8;
+            for idx in 0..52 {
+                raw[off + idx] = (lcg_next(&mut s) >> 32) as u8;
             }
+            raw[off + 52..off + 54].copy_from_slice(&0x3400_u16.to_le_bytes());
         }
     }
     raw
@@ -216,10 +216,10 @@ fn fill_tq2_0_bytes(rows: usize, cols: usize, seed: u64) -> Vec<u8> {
     for r in 0..rows {
         for b in 0..blocks {
             let off = (r * blocks + b) * TQ2_0_BLOCK_BYTES;
-            raw[off..off + 2].copy_from_slice(&0x3400_u16.to_le_bytes());
-            for idx in 2..TQ2_0_BLOCK_BYTES {
+            for idx in 0..64 {
                 raw[off + idx] = (lcg_next(&mut s) >> 32) as u8;
             }
+            raw[off + 64..off + 66].copy_from_slice(&0x3400_u16.to_le_bytes());
         }
     }
     raw

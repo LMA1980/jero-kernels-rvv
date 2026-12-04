@@ -3980,10 +3980,12 @@ mod tests {
                     QuantType::F32 => [0x00, 0x00, 0x80, 0x3E][idx % 4], // 0.25_f32
                     QuantType::F16 => [0x00, 0x38][idx % 2],             // 0.5_f16
                     QuantType::BF16 => [0x80, 0x3E][idx % 2],            // 0.25_bf16
-                    QuantType::TQ1_0 | QuantType::TQ2_0 if idx % row_stride < 2 => {
-                        [0x00, 0x38][idx % 2]
+                    QuantType::TQ1_0 if idx % row_stride >= 52 => {
+                        [0x00, 0x38][(idx % row_stride) - 52]
                     }
-                    QuantType::TQ1_0 => pattern % 243,
+                    QuantType::TQ2_0 if idx % row_stride >= 64 => {
+                        [0x00, 0x38][(idx % row_stride) - 64]
+                    }
                     _ => pattern,
                 };
             }
@@ -4174,13 +4176,13 @@ mod tests {
             );
         }
 
-        // Verify TQ1_LUT matches base-3 decomposition for all 256 byte values.
+        // Verify TQ1_LUT matches ggml-quants.c fixed-point pow3 = [1, 3, 9, 27, 81] decoding.
+        let pow3 = [1_u8, 3, 9, 27, 81];
         for b in 0..=255_u8 {
-            let mut cur = b;
-            for j in 0..5 {
-                let expected = i8::try_from(cur % 3).unwrap_or(0) - 1;
-                assert_eq!(crate::ime::TQ1_LUT[usize::from(b)][j], expected);
-                cur /= 3;
+            for (n, &p) in pow3.iter().enumerate() {
+                let q = b.wrapping_mul(p);
+                let expected = i8::try_from((u16::from(q) * 3) >> 8).unwrap_or(0) - 1;
+                assert_eq!(crate::ime::TQ1_LUT[usize::from(b)][n], expected);
             }
         }
 

@@ -377,9 +377,9 @@ fn build_synthetic_quant_tensor(quant: QuantType, rows: usize, cols: usize, seed
                         let t1 = ((r + i + 1) % 3) as u8;
                         let t2 = ((b + i + 2) % 3) as u8;
                         let t3 = ((r + b + i) % 3) as u8;
-                        raw[off + 2 + i] = t0 | (t1 << 2) | (t2 << 4) | (t3 << 6);
+                        raw[off + i] = t0 | (t1 << 2) | (t2 << 4) | (t3 << 6);
                     }
-                    raw[off..off + 2].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
+                    raw[off + 64..off + 66].copy_from_slice(&f32_to_f16_bits(0.25).to_le_bytes());
                 }
             }
             raw

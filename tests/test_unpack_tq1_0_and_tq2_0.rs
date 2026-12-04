@@ -18,16 +18,15 @@ use jero_kernels_rvv::{relu_squared_gate_f32, relu_squared_gate_scalar, subln_qu
 #[test]
 fn test_unpack_tq1_0_and_tq2_0() {
     // ------------------------------------------------------------------------
-    // TQ2_0: 66 bytes per block = 2B FP16 scale + 64B packed 2-bit digits
-    // 2-bit mapping: 0 -> -1, 1 -> 0, 2 -> +1
+    // TQ2_0: 66 bytes per block = 64B packed 2-bit digits + 2B FP16 scale at [64..66]
+    // 2-bit mapping: 0 -> -1, 1 -> 0, 2 -> +1 in 32-element planes (j in [0, 32], l in 0..4)
     // ------------------------------------------------------------------------
     let mut block_tq2 = [0u8; TQ2_0_BLOCK_BYTES];
-    // Scale = 1.5 in FP16: 0x3E00
-    block_tq2[0..2].copy_from_slice(&0x3E00_u16.to_le_bytes());
+    // Scale = 1.5 in FP16: 0x3E00 at [64..66]
+    block_tq2[64..66].copy_from_slice(&0x3E00_u16.to_le_bytes());
 
-    // Byte pattern: 0b10_01_00_10 (elem 0: 2->+1, elem 1: 0->-1, elem 2: 1->0, elem 3: 2->+1)
-    // 0x92 = 0b10010010
-    for b in &mut block_tq2[2..66] {
+    // Byte pattern: 0b10_01_00_10 = 0x92 -> l=0: 2(+1), l=1: 0(-1), l=2: 1(0), l=3: 2(+1)
+    for b in &mut block_tq2[..64] {
         *b = 0x92;
     }
 
@@ -35,48 +34,64 @@ fn test_unpack_tq1_0_and_tq2_0() {
     let scale_tq2 = unpack_tq2_0_block_i8(&block_tq2, &mut out_tq2);
     assert!((scale_tq2 - 1.5).abs() < 1e-5, "TQ2_0 scale mismatch");
 
-    for chunk in 0..64 {
-        assert_eq!(out_tq2[chunk * 4], 1, "TQ2 element 0 must be +1");
-        assert_eq!(out_tq2[chunk * 4 + 1], -1, "TQ2 element 1 must be -1");
-        assert_eq!(out_tq2[chunk * 4 + 2], 0, "TQ2 element 2 must be 0");
-        assert_eq!(out_tq2[chunk * 4 + 3], 1, "TQ2 element 3 must be +1");
+    for half in [0_usize, 128] {
+        for m in 0..32 {
+            assert_eq!(out_tq2[half + m], 1, "TQ2 l=0 must be +1");
+            assert_eq!(out_tq2[half + 32 + m], -1, "TQ2 l=1 must be -1");
+            assert_eq!(out_tq2[half + 64 + m], 0, "TQ2 l=2 must be 0");
+            assert_eq!(out_tq2[half + 96 + m], 1, "TQ2 l=3 must be +1");
+        }
     }
 
     // ------------------------------------------------------------------------
-    // TQ1_0: 54 bytes per block = 2B FP16 scale + 52B packed base-3 digits
-    // Base-3 digits: (val % 3) - 1 in {-1, 0, +1}
-    // 51 bytes * 5 = 255 digits + 1 byte with 1 digit = 256 elements
+    // TQ1_0: 54 bytes per block = 48B qs + 4B qh + 2B FP16 scale at [52..54]
+    // Decoded via ggml-quants.c fixed-point pow3 = [1, 3, 9, 27, 81]
     // ------------------------------------------------------------------------
     let mut block_tq1 = [0u8; TQ1_0_BLOCK_BYTES];
-    // Scale = 2.0 in FP16: 0x4000
-    block_tq1[0..2].copy_from_slice(&0x4000_u16.to_le_bytes());
+    // Scale = 2.0 in FP16: 0x4000 at [52..54]
+    block_tq1[52..54].copy_from_slice(&0x4000_u16.to_le_bytes());
 
-    // Encode base-3 pattern: d0=+1 (2), d1=-1 (0), d2=0 (1), d3=+1 (2), d4=-1 (0)
-    // byte = 2 + 0*3 + 1*9 + 2*27 + 0*81 = 2 + 9 + 54 = 65
-    for b in &mut block_tq1[2..53] {
-        *b = 65;
+    // Byte 0x80 (128) decodes to [0, 0, 0, 0, 0]; 0xFF (255) decodes to [+1; 5]; 0x00 to [-1; 5]
+    for (idx, b) in block_tq1[..52].iter_mut().enumerate() {
+        *b = match idx % 3 {
+            0 => 255,
+            1 => 128,
+            _ => 0,
+        };
     }
-    // 52nd byte (index 53): 1 digit: d0 = +1 (2)
-    block_tq1[53] = 2;
 
     let mut out_tq1 = [0_i8; TQ1_0_BLOCK_ELEMENTS];
     let scale_tq1 = unpack_tq1_0_block_i8(&block_tq1, &mut out_tq1);
     assert!((scale_tq1 - 2.0).abs() < 1e-5, "TQ1_0 scale mismatch");
 
-    for chunk in 0..51 {
-        assert_eq!(out_tq1[chunk * 5], 1, "TQ1 element 0 must be +1");
-        assert_eq!(out_tq1[chunk * 5 + 1], -1, "TQ1 element 1 must be -1");
-        assert_eq!(out_tq1[chunk * 5 + 2], 0, "TQ1 element 2 must be 0");
-        assert_eq!(out_tq1[chunk * 5 + 3], 1, "TQ1 element 3 must be +1");
-        assert_eq!(out_tq1[chunk * 5 + 4], -1, "TQ1 element 4 must be -1");
+    let expected_from_idx = |idx: usize| -> i8 {
+        match idx % 3 {
+            0 => 1,
+            1 => 0,
+            _ => -1,
+        }
+    };
+    for m in 0..32 {
+        for n in 0..5 {
+            assert_eq!(out_tq1[n * 32 + m], expected_from_idx(m));
+        }
     }
-    assert_eq!(out_tq1[255], 1, "TQ1 256th element must be +1");
+    for m in 0..16 {
+        for n in 0..5 {
+            assert_eq!(out_tq1[160 + n * 16 + m], expected_from_idx(32 + m));
+        }
+    }
+    for j in 0..4 {
+        for n in 0..4 {
+            assert_eq!(out_tq1[240 + n * 4 + j], expected_from_idx(48 + j));
+        }
+    }
 
     // Scale edge cases
-    block_tq2[0..2].copy_from_slice(&0x0000_u16.to_le_bytes());
+    block_tq2[64..66].copy_from_slice(&0x0000_u16.to_le_bytes());
     assert_eq!(unpack_tq2_0_block_i8(&block_tq2, &mut out_tq2), 0.0);
 
-    block_tq2[0..2].copy_from_slice(&0x7C00_u16.to_le_bytes()); // +Inf clamped safely to 0.0
+    block_tq2[64..66].copy_from_slice(&0x7C00_u16.to_le_bytes()); // +Inf clamped safely to 0.0
     assert_eq!(unpack_tq2_0_block_i8(&block_tq2, &mut out_tq2), 0.0);
 }
 
@@ -91,11 +106,11 @@ fn test_bitlinear_ime_rvv_bit_identical() {
 
     for r in 0..rows {
         let base = r * TQ2_0_BLOCK_BYTES;
-        // FP16 scale = 0.5 (0x3800)
-        raw_bytes[base..base + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
         for i in 0..64 {
-            raw_bytes[base + 2 + i] = ((r * 13 + i * 7) % 256) as u8;
+            raw_bytes[base + i] = ((r * 13 + i * 7) % 256) as u8;
         }
+        // FP16 scale = 0.5 (0x3800) at [64..66]
+        raw_bytes[base + 64..base + 66].copy_from_slice(&0x3800_u16.to_le_bytes());
     }
 
     let shape = [rows, cols];
@@ -135,7 +150,7 @@ fn test_bitlinear_tq1_tq2_ime_vs_rvv() {
     let mut raw_tq1 = vec![0x55_u8; rows * (2 * TQ1_0_BLOCK_BYTES)];
     for blk in 0..(rows * 2) {
         let base = blk * TQ1_0_BLOCK_BYTES;
-        raw_tq1[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
+        raw_tq1[base + 52..base + 54].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
     }
     let shape_tq1 = [rows, cols];
     let weights_tq1 =
@@ -146,7 +161,7 @@ fn test_bitlinear_tq1_tq2_ime_vs_rvv() {
     let mut raw_tq2 = vec![0xAA_u8; rows * (2 * TQ2_0_BLOCK_BYTES)];
     for blk in 0..(rows * 2) {
         let base = blk * TQ2_0_BLOCK_BYTES;
-        raw_tq2[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
+        raw_tq2[base + 64..base + 66].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
     }
     let shape_tq2 = [rows, cols];
     let weights_tq2 =
@@ -173,7 +188,7 @@ fn test_bitlinear_tq1_tq2_ime_vs_rvv() {
     let mut raw_unaligned = vec![0x64_u8; unaligned_rows * TQ2_0_BLOCK_BYTES];
     for r in 0..unaligned_rows {
         let base = r * TQ2_0_BLOCK_BYTES;
-        raw_unaligned[base..base + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
+        raw_unaligned[base + 64..base + 66].copy_from_slice(&0x3800_u16.to_le_bytes());
     }
     let shape_unaligned = [unaligned_rows, 256];
     let weights_unaligned = TensorView::from_bytes(
@@ -218,22 +233,21 @@ fn test_tq1_0_tq2_0_bitlinear_equivalence() {
     let mut raw_tq2 = vec![0u8; rows * TQ2_0_BLOCK_BYTES];
     for r in 0..rows {
         let base = r * TQ2_0_BLOCK_BYTES;
-        raw_tq2[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes());
         // All +1: 2-bit value 2 -> 0b10101010 = 0xAA
-        for b in &mut raw_tq2[base + 2..base + 66] {
+        for b in &mut raw_tq2[base..base + 64] {
             *b = 0xAA;
         }
+        raw_tq2[base + 64..base + 66].copy_from_slice(&0x3C00_u16.to_le_bytes());
     }
 
     let mut raw_tq1 = vec![0u8; rows * TQ1_0_BLOCK_BYTES];
     for r in 0..rows {
         let base = r * TQ1_0_BLOCK_BYTES;
-        raw_tq1[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes());
-        // All +1: base-3 digit 2 -> 2 + 6 + 18 + 54 + 162 = 242 (0xF2)
-        for b in &mut raw_tq1[base + 2..base + 53] {
-            *b = 242;
+        // All +1 under ggml pow3 encoding: 0xFF (255)
+        for b in &mut raw_tq1[base..base + 52] {
+            *b = 255;
         }
-        raw_tq1[base + 53] = 2; // 256th element
+        raw_tq1[base + 52..base + 54].copy_from_slice(&0x3C00_u16.to_le_bytes());
     }
 
     let shape = [rows, cols];
@@ -381,7 +395,7 @@ fn test_subln_absmax_and_relu2() {
     let mut raw_w = vec![0xAA_u8; intermediate_dim * TQ2_0_BLOCK_BYTES];
     for r in 0..intermediate_dim {
         let base = r * TQ2_0_BLOCK_BYTES;
-        raw_w[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // scale 1.0
+        raw_w[base + 64..base + 66].copy_from_slice(&0x3C00_u16.to_le_bytes()); // scale 1.0
     }
     let shape_gate_up = [intermediate_dim, hidden_dim];
     let w_gate = TensorView::from_bytes(
@@ -423,7 +437,7 @@ fn test_subln_absmax_and_relu2() {
     let mut raw_w_down = vec![0x55_u8; hidden_dim * (2 * TQ2_0_BLOCK_BYTES)];
     for blk in 0..(hidden_dim * 2) {
         let base = blk * TQ2_0_BLOCK_BYTES;
-        raw_w_down[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // scale 1.0
+        raw_w_down[base + 64..base + 66].copy_from_slice(&0x3C00_u16.to_le_bytes()); // scale 1.0
     }
     let shape_down = [hidden_dim, intermediate_dim];
     let w_down = TensorView::from_bytes(

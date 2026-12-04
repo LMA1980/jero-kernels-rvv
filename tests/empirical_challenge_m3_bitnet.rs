@@ -447,10 +447,10 @@ fn test_challenge_bitlinear_tq1_tq2_ime_rvv_exhaustive_equivalence() {
             } else {
                 0x3800_u16
             };
-            raw_tq2[base..base + 2].copy_from_slice(&d_bits.to_le_bytes());
             for k in 0..64 {
-                raw_tq2[base + 2 + k] = ((b * 31 + k * 7) % 256) as u8;
+                raw_tq2[base + k] = ((b * 31 + k * 7) % 256) as u8;
             }
+            raw_tq2[base + 64..base + 66].copy_from_slice(&d_bits.to_le_bytes());
         }
 
         let view_tq2 = TensorView::from_bytes("w_tq2", QuantType::TQ2_0, &shape, 0, &raw_tq2)
@@ -477,11 +477,10 @@ fn test_challenge_bitlinear_tq1_tq2_ime_rvv_exhaustive_equivalence() {
         for b in 0..blocks_tq1 {
             let base = b * TQ1_0_BLOCK_BYTES;
             let d_bits = 0x3C00_u16; // 1.0
-            raw_tq1[base..base + 2].copy_from_slice(&d_bits.to_le_bytes());
-            for k in 0..51 {
-                raw_tq1[base + 2 + k] = ((b * 23 + k * 11) % 243) as u8;
+            for k in 0..52 {
+                raw_tq1[base + k] = ((b * 23 + k * 11) % 256) as u8;
             }
-            raw_tq1[base + 53] = (b % 3) as u8;
+            raw_tq1[base + 52..base + 54].copy_from_slice(&d_bits.to_le_bytes());
         }
 
         let view_tq1 = TensorView::from_bytes("w_tq1", QuantType::TQ1_0, &shape, 0, &raw_tq1)
@@ -512,7 +511,7 @@ fn test_challenge_bitlinear_tq1_tq2_ime_rvv_exhaustive_equivalence() {
 fn test_challenge_unpack_tq1_tq2_all_trits_and_fuzzing() {
     // A. TQ1_0: All -1s (byte = 0)
     let mut block_tq1_all_neg = [0u8; TQ1_0_BLOCK_BYTES];
-    block_tq1_all_neg[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
+    block_tq1_all_neg[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
     let mut out_tq1 = [0_i8; TQ1_0_BLOCK_ELEMENTS];
     let s = unpack_tq1_0_block_i8(&block_tq1_all_neg, &mut out_tq1);
     assert_eq!(s, 1.0);
@@ -521,30 +520,28 @@ fn test_challenge_unpack_tq1_tq2_all_trits_and_fuzzing() {
         "Byte 0 in TQ1_0 must unpack to all -1"
     );
 
-    // B. TQ1_0: All 0s (digit 1 -> 1 + 3 + 9 + 27 + 81 = 121)
-    let mut block_tq1_all_zero = [121u8; TQ1_0_BLOCK_BYTES];
-    block_tq1_all_zero[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
-    block_tq1_all_zero[53] = 1; // 256th element
+    // B. TQ1_0: All 0s (ggml pow3 encoding: 0x80 = 128)
+    let mut block_tq1_all_zero = [128_u8; TQ1_0_BLOCK_BYTES];
+    block_tq1_all_zero[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let _ = unpack_tq1_0_block_i8(&block_tq1_all_zero, &mut out_tq1);
     assert!(
         out_tq1.iter().all(|&v| v == 0),
-        "Byte 121 in TQ1_0 must unpack to all 0"
+        "Byte 128 in TQ1_0 must unpack to all 0"
     );
 
-    // C. TQ1_0: All +1s (digit 2 -> 2 + 6 + 18 + 54 + 162 = 242)
-    let mut block_tq1_all_pos = [242u8; TQ1_0_BLOCK_BYTES];
-    block_tq1_all_pos[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
-    block_tq1_all_pos[53] = 2; // 256th element
+    // C. TQ1_0: All +1s (ggml pow3 encoding: 0xFF = 255)
+    let mut block_tq1_all_pos = [255_u8; TQ1_0_BLOCK_BYTES];
+    block_tq1_all_pos[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let _ = unpack_tq1_0_block_i8(&block_tq1_all_pos, &mut out_tq1);
     assert!(
         out_tq1.iter().all(|&v| v == 1),
-        "Byte 242 in TQ1_0 must unpack to all +1"
+        "Byte 255 in TQ1_0 must unpack to all +1"
     );
 
-    // D. TQ1_0: Out of range byte values (243..=255) must NOT panic and must stay in {-1, 0, 1}
+    // D. TQ1_0: Arbitrary byte values (0..=255) must NOT panic and must stay in {-1, 0, 1}
     for bad_byte in 243..=255 {
         let mut block_fuzz = [bad_byte; TQ1_0_BLOCK_BYTES];
-        block_fuzz[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+        block_fuzz[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes());
         let _ = unpack_tq1_0_block_i8(&block_fuzz, &mut out_tq1);
         for &v in &out_tq1 {
             assert!(
@@ -556,20 +553,20 @@ fn test_challenge_unpack_tq1_tq2_all_trits_and_fuzzing() {
 
     // E. TQ2_0: All -1s (byte = 0x00)
     let mut block_tq2_all_neg = [0u8; TQ2_0_BLOCK_BYTES];
-    block_tq2_all_neg[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+    block_tq2_all_neg[64..66].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let mut out_tq2 = [0_i8; TQ2_0_BLOCK_ELEMENTS];
     let _ = unpack_tq2_0_block_i8(&block_tq2_all_neg, &mut out_tq2);
     assert!(out_tq2.iter().all(|&v| v == -1));
 
     // F. TQ2_0: All 0s (byte = 0x55 = 0b01010101)
     let mut block_tq2_all_zero = [0x55_u8; TQ2_0_BLOCK_BYTES];
-    block_tq2_all_zero[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+    block_tq2_all_zero[64..66].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let _ = unpack_tq2_0_block_i8(&block_tq2_all_zero, &mut out_tq2);
     assert!(out_tq2.iter().all(|&v| v == 0));
 
     // G. TQ2_0: All +1s (byte = 0xAA = 0b10101010)
     let mut block_tq2_all_pos = [0xAA_u8; TQ2_0_BLOCK_BYTES];
-    block_tq2_all_pos[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+    block_tq2_all_pos[64..66].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let _ = unpack_tq2_0_block_i8(&block_tq2_all_pos, &mut out_tq2);
     assert!(out_tq2.iter().all(|&v| v == 1));
 }
@@ -605,17 +602,17 @@ fn test_challenge_end_to_end_chaining_bitnet_ffn() {
     let mut raw_gate = vec![0xAA_u8; (intermediate_dim * hidden_dim / 256) * TQ2_0_BLOCK_BYTES];
     for b in 0..(intermediate_dim * hidden_dim / 256) {
         let base = b * TQ2_0_BLOCK_BYTES;
-        raw_gate[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
+        raw_gate[base + 64..base + 66].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
     }
     let w_gate = TensorView::from_bytes("gate", QuantType::TQ2_0, &shape_gate_up, 0, &raw_gate)
         .expect("gate view");
     let w_up = TensorView::from_bytes("up", QuantType::TQ2_0, &shape_gate_up, 0, &raw_gate)
         .expect("up view");
 
-    let mut raw_down = vec![0x55_u8; (hidden_dim * intermediate_dim / 256) * TQ1_0_BLOCK_BYTES];
+    let mut raw_down = vec![0x80_u8; (hidden_dim * intermediate_dim / 256) * TQ1_0_BLOCK_BYTES];
     for b in 0..(hidden_dim * intermediate_dim / 256) {
         let base = b * TQ1_0_BLOCK_BYTES;
-        raw_down[base..base + 2].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
+        raw_down[base + 52..base + 54].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0
     }
     let w_down = TensorView::from_bytes("down", QuantType::TQ1_0, &shape_down, 0, &raw_down)
         .expect("down view");
