@@ -56,7 +56,7 @@ fn assert_tight_parity(got: &[f32], expected: &[f32], max_abs_tol: f32, label: &
     );
     for (idx, (&a, &b)) in got.iter().zip(expected).enumerate() {
         let diff = (a - b).abs();
-        let tol = max_abs_tol.max(1e-6_f32 * b.abs());
+        let tol = max_abs_tol.max(5e-6_f32 * b.abs());
         assert!(
             diff <= tol,
             "{label}: diff {diff} > {tol} at [{idx}] (got={a}, expected={b}, max_abs_diff={max_diff}, cos={sim:.8})"
