@@ -287,18 +287,20 @@ fn quantize_block32_rvv(src: &[f32; 32], dst_q8: &mut [i8; 32]) -> (f32, f32) {
     let mut rem_q = 32_usize;
 
     // SAFETY: `clean` has 32 sanitized `f32`s and `dst_q8` has space for 32 `i8`s.
-    // `csrrwi t2, frm, 4` temporarily sets `RMM` (ties-to-max-magnitude, matching `f32::round`)
-    // and restores the caller's `frm` before returning.
+    // `frm = 4` (`RMM`, ties-to-max-magnitude, matching `f32::round`) is scoped strictly around
+    // `vfcvt.x.f.v` so floating-point scaling stays in `RNE`.
     unsafe {
         core::arch::asm!(
-            "csrrwi t2, frm, 4",
+            "csrr t2, frm",
             "3:",
             "vsetvli t0, {rem}, e32, m4, ta, ma",
             "vle32.v v8, ({pc})",
             "vfmul.vf v8, v8, {inv_d}",
             "vfmax.vf v8, v8, {min_q}",
             "vfmin.vf v8, v8, {max_q}",
+            "csrrwi zero, frm, 4",
             "vfcvt.x.f.v v8, v8",
+            "csrw frm, t2",
             "vsetvli zero, t0, e16, m2, ta, ma",
             "vnsra.wi v12, v8, 0",
             "vsetvli zero, t0, e8, m1, ta, ma",
@@ -309,7 +311,6 @@ fn quantize_block32_rvv(src: &[f32; 32], dst_q8: &mut [i8; 32]) -> (f32, f32) {
             "add {pc}, {pc}, t1",
             "sub {rem}, {rem}, t0",
             "bnez {rem}, 3b",
-            "csrrw zero, frm, t2",
             pc = inout(reg) pc_in,
             pq = inout(reg) pq,
             rem = inout(reg) rem_q,
@@ -2921,7 +2922,7 @@ fn execute_gemm_repacked_rows(
                                     );
                                 }
                             }
-                        } else if use_hw_ime {
+                        } else if use_hw_ime && m >= 4 {
                             let a_i8 = a_row_tiles;
                             let b_i8 = Aligned128::slice_as_i8(b_row_tiles);
                             let p_x_sums = x_sums_tile.map_or(core::ptr::null(), <[f32]>::as_ptr);
@@ -5297,7 +5298,7 @@ fn execute_nibble_gemm_rows(
                 }
             } else {
                 #[cfg(all(target_arch = "riscv64", not(miri)))]
-                if use_hw_ime {
+                if use_hw_ime && m >= 4 {
                     let a_i8 = Aligned128::slice_as_i8(a_row_tiles);
                     let b_u8 = Aligned128::slice_as_bytes(b_nib_tiles);
                     let p_act_sums = act_sums_tile.map_or(core::ptr::null(), <[f32]>::as_ptr);

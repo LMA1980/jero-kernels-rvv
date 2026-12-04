@@ -5,6 +5,9 @@ use jero_core::{
     K3Error, QuantType, SCRATCH_ALIGNMENT, ScratchScope, ScratchWorkspace, TensorView,
 };
 
+#[cfg(not(miri))]
+use rayon::prelude::*;
+
 use crate::f16_to_f32_finite;
 #[cfg(any(not(target_arch = "riscv64"), miri))]
 use crate::ime::unpack_tq2_0_block_i8;
@@ -12,9 +15,10 @@ use crate::ime::{
     TQ1_0_BLOCK_BYTES, TQ1_0_BLOCK_ELEMENTS, TQ2_0_BLOCK_BYTES, TQ2_0_BLOCK_ELEMENTS, dot_i8_vector,
 };
 use crate::quant::{
-    Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES, Q5_0_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES,
-    Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
-    Q8_0_BLOCK_ELEMENTS, validate_q5_k_dimensions, validate_q6_k_dimensions,
+    I2_S_BLOCK_BYTES, I2_S_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES,
+    Q5_0_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
+    Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, read_i2_s_trailer_scale,
+    unpack_i2_s_block_i8, validate_q5_k_dimensions, validate_q6_k_dimensions,
     validate_q8_0_dimensions, validate_quant_matvec_dimensions,
 };
 use crate::{Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, validate_q4_k_m_dimensions};
@@ -306,7 +310,7 @@ fn quantize_block_q8_0_rvv(x: &[f32], blk: &mut BlockQ8_0) {
     // strictly disjoint and `VLEN >= 128` safe.
     unsafe {
         core::arch::asm!(
-            "csrrwi {saved_frm}, frm, 4",
+            "csrr {saved_frm}, frm",
             "2:",
             "vsetvli {vl}, {rem}, e32, m4, ta, ma",
             "vle32.v v8, ({px})",
@@ -317,7 +321,9 @@ fn quantize_block_q8_0_rvv(x: &[f32], blk: &mut BlockQ8_0) {
             "vfmul.vf v8, v8, {inv_s}",
             "vfmax.vf v8, v8, {min_q}",
             "vfmin.vf v8, v8, {max_q}",
+            "csrrwi zero, frm, 4",
             "vfcvt.x.f.v v8, v8",
+            "csrw frm, {saved_frm}",
             "vsetvli zero, {vl}, e16, m2, ta, ma",
             "vnsra.wi v4, v8, 0",
             "vsetvli zero, {vl}, e8, m1, ta, ma",
@@ -328,7 +334,6 @@ fn quantize_block_q8_0_rvv(x: &[f32], blk: &mut BlockQ8_0) {
             "add {pq}, {pq}, {vl}",
             "sub {rem}, {rem}, {vl}",
             "bnez {rem}, 2b",
-            "csrrw zero, frm, {saved_frm}",
             px = inout(reg) ptr_x2 => _,
             pq = inout(reg) ptr_q => _,
             rem = inout(reg) rem2 => _,
@@ -505,7 +510,7 @@ fn quantize_block_q8_k_rvv(x: &[f32], blk: &mut BlockQ8K) {
     // `VLEN >= 128`).
     unsafe {
         core::arch::asm!(
-            "csrrwi {saved_frm}, frm, 4",
+            "csrr {saved_frm}, frm",
             "2:",
             "vsetivli zero, 16, e32, m4, ta, ma",
             "vle32.v v8, ({px})",
@@ -516,7 +521,9 @@ fn quantize_block_q8_k_rvv(x: &[f32], blk: &mut BlockQ8K) {
             "vfmul.vf v8, v8, {inv_s}",
             "vfmax.vf v8, v8, {min_q}",
             "vfmin.vf v8, v8, {max_q}",
+            "csrrwi zero, frm, 4",
             "vfcvt.x.f.v v8, v8",
+            "csrw frm, {saved_frm}",
             "vsetivli zero, 16, e16, m2, ta, ma",
             "vnsra.wi v4, v8, 0",
             "vsetivli zero, 16, e8, m1, ta, ma",
@@ -533,7 +540,6 @@ fn quantize_block_q8_k_rvv(x: &[f32], blk: &mut BlockQ8K) {
             "addi {pbs}, {pbs}, 2",
             "addi {sb}, {sb}, -1",
             "bnez {sb}, 2b",
-            "csrrw zero, frm, {saved_frm}",
             px = inout(reg) ptr_x2 => _,
             pq = inout(reg) ptr_q => _,
             pbs = inout(reg) ptr_bs => _,
@@ -638,6 +644,209 @@ pub fn quantize_row_q8_k_in_scope<'a>(
     let blocks = f32_scratch_as_blocks_mut::<BlockQ8K>(raw, n_blocks);
     quantize_row_q8_k(x, blocks)?;
     Ok(blocks)
+}
+
+/// Reusable pre-quantized [`BlockQ8K`] activation buffer shared across multiple projections (`Q`/`K`/`V`,
+/// `gate`/`up`) for zero-steady-state-allocation `M = 1` GEMV (`Q4_K`, `Q5_K`, `Q6_K`, `TQ1_0`,
+/// `TQ2_0`).
+#[derive(Clone, Debug, Default)]
+pub struct QuantizedInputQ8K {
+    blocks: Vec<BlockQ8K>,
+    active_blocks: usize,
+}
+
+impl QuantizedInputQ8K {
+    /// Creates an empty reusable `BlockQ8K` input buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates capacity for at least `cols` scalar `f32` elements (rounded up to `256`-element
+    /// `Q8_K` blocks) so subsequent [`Self::quantize`] calls perform zero allocations.
+    #[must_use]
+    pub fn with_capacity_elements(cols: usize) -> Self {
+        let cap = cols.div_ceil(Q8_K_BLOCK_ELEMENTS);
+        Self {
+            blocks: Vec::with_capacity(cap),
+            active_blocks: 0,
+        }
+    }
+
+    /// Allocates a new buffer and immediately quantizes `input` into `BlockQ8K` blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `256`.
+    pub fn from_f32(input: &[f32]) -> Result<Self, K3Error> {
+        let mut buf = Self::with_capacity_elements(input.len());
+        buf.quantize_into(input)?;
+        Ok(buf)
+    }
+
+    /// Quantizes `input` into internal reusable storage and returns `&[BlockQ8K]`.
+    ///
+    /// Steady-state calls with `input.len() / 256 <= capacity` reuse the existing buffer with
+    /// zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `256`.
+    pub fn quantize(&mut self, input: &[f32]) -> Result<&[BlockQ8K], K3Error> {
+        self.quantize_into(input)?;
+        Ok(self.blocks())
+    }
+
+    /// Quantizes `input` into internal reusable storage with zero steady-state allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `256`.
+    pub fn quantize_into(&mut self, input: &[f32]) -> Result<(), K3Error> {
+        let n_blocks = validate_activation_input(
+            "QuantizedInputQ8K::quantize_into",
+            input.len(),
+            self.blocks.len(),
+            Q8_K_BLOCK_ELEMENTS,
+        )?;
+        if self.blocks.len() < n_blocks {
+            self.blocks.resize(n_blocks, BlockQ8K::ZERO);
+        }
+        quantize_row_q8_k(input, &mut self.blocks[..n_blocks])?;
+        self.active_blocks = n_blocks;
+        Ok(())
+    }
+
+    /// Returns the currently quantized `BlockQ8K` slice.
+    #[must_use]
+    pub fn blocks(&self) -> &[BlockQ8K] {
+        &self.blocks[..self.active_blocks]
+    }
+
+    /// Alias for [`Self::blocks`].
+    #[must_use]
+    pub fn as_blocks(&self) -> &[BlockQ8K] {
+        self.blocks()
+    }
+
+    /// Number of quantized `f32` elements currently held.
+    #[must_use]
+    pub const fn len_elements(&self) -> usize {
+        self.active_blocks * Q8_K_BLOCK_ELEMENTS
+    }
+
+    /// Number of active `BlockQ8K` blocks currently held.
+    #[must_use]
+    pub const fn num_blocks(&self) -> usize {
+        self.active_blocks
+    }
+
+    /// Returns `true` when no quantized blocks are currently active.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.active_blocks == 0
+    }
+}
+
+/// Reusable pre-quantized [`BlockQ8_0`] activation buffer shared across multiple projections (`Q`/`K`/`V`,
+/// `gate`/`up`) for zero-steady-state-allocation `M = 1` GEMV (`Q4_0`, `Q5_0`, `Q8_0`, `I2_S`).
+#[derive(Clone, Debug, Default)]
+pub struct QuantizedInputQ8_0 {
+    blocks: Vec<BlockQ8_0>,
+    active_blocks: usize,
+}
+
+impl QuantizedInputQ8_0 {
+    /// Creates an empty reusable `BlockQ8_0` input buffer.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pre-allocates capacity for at least `cols` scalar `f32` elements (rounded up to `32`-element
+    /// `Q8_0` blocks) so subsequent [`Self::quantize`] calls perform zero allocations.
+    #[must_use]
+    pub fn with_capacity_elements(cols: usize) -> Self {
+        let cap = cols.div_ceil(Q8_0_BLOCK_ELEMENTS);
+        Self {
+            blocks: Vec::with_capacity(cap),
+            active_blocks: 0,
+        }
+    }
+
+    /// Allocates a new buffer and immediately quantizes `input` into `BlockQ8_0` blocks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `32`.
+    pub fn from_f32(input: &[f32]) -> Result<Self, K3Error> {
+        let mut buf = Self::with_capacity_elements(input.len());
+        buf.quantize_into(input)?;
+        Ok(buf)
+    }
+
+    /// Quantizes `input` into internal reusable storage and returns `&[BlockQ8_0]`.
+    ///
+    /// Steady-state calls with `input.len() / 32 <= capacity` reuse the existing buffer with
+    /// zero heap allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `32`.
+    pub fn quantize(&mut self, input: &[f32]) -> Result<&[BlockQ8_0], K3Error> {
+        self.quantize_into(input)?;
+        Ok(self.blocks())
+    }
+
+    /// Quantizes `input` into internal reusable storage with zero steady-state allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] if `input` is empty or not a multiple of `32`.
+    pub fn quantize_into(&mut self, input: &[f32]) -> Result<(), K3Error> {
+        let n_blocks = validate_activation_input(
+            "QuantizedInputQ8_0::quantize_into",
+            input.len(),
+            self.blocks.len(),
+            Q8_0_BLOCK_ELEMENTS,
+        )?;
+        if self.blocks.len() < n_blocks {
+            self.blocks.resize(n_blocks, BlockQ8_0::ZERO);
+        }
+        quantize_row_q8_0_f32(input, &mut self.blocks[..n_blocks])?;
+        self.active_blocks = n_blocks;
+        Ok(())
+    }
+
+    /// Returns the currently quantized `BlockQ8_0` slice.
+    #[must_use]
+    pub fn blocks(&self) -> &[BlockQ8_0] {
+        &self.blocks[..self.active_blocks]
+    }
+
+    /// Alias for [`Self::blocks`].
+    #[must_use]
+    pub fn as_blocks(&self) -> &[BlockQ8_0] {
+        self.blocks()
+    }
+
+    /// Number of quantized `f32` elements currently held.
+    #[must_use]
+    pub const fn len_elements(&self) -> usize {
+        self.active_blocks * Q8_0_BLOCK_ELEMENTS
+    }
+
+    /// Number of active `BlockQ8_0` blocks currently held.
+    #[must_use]
+    pub const fn num_blocks(&self) -> usize {
+        self.active_blocks
+    }
+
+    /// Returns `true` when no quantized blocks are currently active.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.active_blocks == 0
+    }
 }
 
 #[inline]
@@ -1503,17 +1712,17 @@ pub fn vec_dot_q8_0_q8_0(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> Result<f32,
 /// Shared 4-row unrolled GEMV row-group driver supporting arbitrary chunked activation slices
 /// without heap allocation.
 #[inline]
-#[expect(
+#[allow(
     clippy::too_many_arguments,
-    reason = "generic row driver parameterizes 4-row and 1-row kernels over chunk offsets"
+    reason = "shared 4-row/1-row strip driver over contiguous row slices"
 )]
-fn run_4row_chunked_gemv<X, F4, F1>(
+fn run_4row_rows_impl<X, F4, F1>(
     output: &mut [f32],
     raw_bytes: &[u8],
     rows: usize,
     row_stride_bytes: usize,
-    blk_offset: usize,
-    blk_bytes: usize,
+    byte_off: usize,
+    chunk_bytes: usize,
     x_chunk: &[X],
     accumulate: bool,
     mut kernel_4x: F4,
@@ -1522,8 +1731,6 @@ fn run_4row_chunked_gemv<X, F4, F1>(
     F4: FnMut(&[u8], &[u8], &[u8], &[u8], &[X]) -> [f32; 4],
     F1: FnMut(&[u8], &[X]) -> f32,
 {
-    let byte_off = blk_offset * blk_bytes;
-    let chunk_bytes = x_chunk.len() * blk_bytes;
     let rows4 = (rows / 4) * 4;
     let mut row = 0_usize;
     while row < rows4 {
@@ -1559,6 +1766,145 @@ fn run_4row_chunked_gemv<X, F4, F1>(
     }
 }
 
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "generic row driver parameterizes 4-row and 1-row kernels over chunk offsets"
+)]
+fn run_4row_chunked_gemv<X, F4, F1>(
+    output: &mut [f32],
+    raw_bytes: &[u8],
+    rows: usize,
+    row_stride_bytes: usize,
+    blk_offset: usize,
+    blk_bytes: usize,
+    x_chunk: &[X],
+    accumulate: bool,
+    kernel_4x: F4,
+    kernel_1x: F1,
+) where
+    F4: FnMut(&[u8], &[u8], &[u8], &[u8], &[X]) -> [f32; 4],
+    F1: FnMut(&[u8], &[X]) -> f32,
+{
+    run_4row_rows_impl(
+        output,
+        raw_bytes,
+        rows,
+        row_stride_bytes,
+        blk_offset * blk_bytes,
+        x_chunk.len() * blk_bytes,
+        x_chunk,
+        accumulate,
+        kernel_4x,
+        kernel_1x,
+    );
+}
+
+fn run_4row_parallel_gemv<X, F4, F1>(
+    output: &mut [f32],
+    raw_bytes: &[u8],
+    rows: usize,
+    row_stride_bytes: usize,
+    x_blocks: &[X],
+    kernel_4x: F4,
+    kernel_1x: F1,
+) where
+    X: Sync,
+    F4: Fn(&[u8], &[u8], &[u8], &[u8], &[X]) -> [f32; 4] + Sync,
+    F1: Fn(&[u8], &[X]) -> f32 + Sync,
+{
+    #[cfg(not(miri))]
+    const PARALLEL_MIN_ROWS: usize = 64;
+    #[cfg(not(miri))]
+    const PARALLEL_CHUNK_ROWS: usize = 64;
+
+    #[cfg(not(miri))]
+    if rows >= PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+        output[..rows]
+            .par_chunks_mut(PARALLEL_CHUNK_ROWS)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let row_start = chunk_idx * PARALLEL_CHUNK_ROWS;
+                let byte_start = row_start * row_stride_bytes;
+                let byte_end = (row_start + out_chunk.len()) * row_stride_bytes;
+                run_4row_rows_impl(
+                    out_chunk,
+                    &raw_bytes[byte_start..byte_end],
+                    out_chunk.len(),
+                    row_stride_bytes,
+                    0,
+                    row_stride_bytes,
+                    x_blocks,
+                    false,
+                    &kernel_4x,
+                    &kernel_1x,
+                );
+            });
+        return;
+    }
+
+    run_4row_rows_impl(
+        output,
+        raw_bytes,
+        rows,
+        row_stride_bytes,
+        0,
+        row_stride_bytes,
+        x_blocks,
+        false,
+        kernel_4x,
+        kernel_1x,
+    );
+}
+
+#[inline]
+fn dot_i2_s_q8_0_block(w_blk: &[u8], x_blks: &[BlockQ8_0]) -> f32 {
+    let Ok(w_arr) = <&[u8; I2_S_BLOCK_BYTES]>::try_from(w_blk) else {
+        return 0.0;
+    };
+    let mut w_i8 = [0_i8; I2_S_BLOCK_ELEMENTS];
+    unpack_i2_s_block_i8(w_arr, &mut w_i8);
+    let mut sum = 0.0_f32;
+    for (sb, x_blk) in x_blks.iter().take(4).enumerate() {
+        if x_blk.d != 0.0 {
+            let dot_sb = dot_i8_vector(
+                &w_i8[sb * Q8_0_BLOCK_ELEMENTS..(sb + 1) * Q8_0_BLOCK_ELEMENTS],
+                &x_blk.qs,
+            );
+            sum += x_blk.d * i32_to_f32(dot_sb);
+        }
+    }
+    sum
+}
+
+#[inline]
+fn dot_i2_s_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    w_blocks
+        .chunks_exact(I2_S_BLOCK_BYTES)
+        .zip(x_blocks.chunks_exact(4))
+        .map(|(wb, xb)| dot_i2_s_q8_0_block(wb, xb))
+        .sum()
+}
+
+#[inline]
+fn dot_i2_s_q8_0_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> [f32; 4] {
+    let mut acc = [0.0_f32; 4];
+    for (idx, xb) in x_blocks.chunks_exact(4).enumerate() {
+        let off = idx * I2_S_BLOCK_BYTES;
+        acc[0] += dot_i2_s_q8_0_block(&r0[off..off + I2_S_BLOCK_BYTES], xb);
+        acc[1] += dot_i2_s_q8_0_block(&r1[off..off + I2_S_BLOCK_BYTES], xb);
+        acc[2] += dot_i2_s_q8_0_block(&r2[off..off + I2_S_BLOCK_BYTES], xb);
+        acc[3] += dot_i2_s_q8_0_block(&r3[off..off + I2_S_BLOCK_BYTES], xb);
+    }
+    acc
+}
+
 fn check_q8_block_len(
     name: &str,
     weights: &TensorView<'_>,
@@ -1592,15 +1938,12 @@ pub fn gemv_q4_0_q8_0(
     let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q4_0, output.len(), weights, cols)?;
     let blocks_per_row = cols / Q4_0_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q4_0_q8_0", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q4_0_BLOCK_BYTES,
-        0,
-        Q4_0_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q4_0_q8_0_4row,
         dot_q4_0_q8_0_row,
     );
@@ -1634,15 +1977,12 @@ pub fn gemv_q5_0_q8_0(
     let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q5_0, output.len(), weights, cols)?;
     let blocks_per_row = cols / Q5_0_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q5_0_q8_0", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q5_0_BLOCK_BYTES,
-        0,
-        Q5_0_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q5_0_q8_0_4row,
         dot_q5_0_q8_0_row,
     );
@@ -1676,15 +2016,12 @@ pub fn gemv_q8_0_q8_0(
     let (rows, _) = validate_q8_0_dimensions(output.len(), weights, cols)?;
     let blocks_per_row = cols / Q8_0_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q8_0_q8_0", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q8_0_BLOCK_BYTES,
-        0,
-        Q8_0_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q8_0_q8_0_4row,
         dot_q8_0_q8_0_row,
     );
@@ -1702,6 +2039,48 @@ pub fn gemv_q8_0_q8_0_4x(
     x_blocks: &[BlockQ8_0],
 ) -> Result<(), K3Error> {
     gemv_q8_0_q8_0(output, weights, x_blocks)
+}
+
+/// Computes 4-row `M = 1` GEMV over `BitNet.cpp` `I2_S` weights and pre-quantized [`BlockQ8_0`]
+/// activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_i2_s_q8_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * Q8_0_BLOCK_ELEMENTS;
+    let (rows, _) = validate_quant_matvec_dimensions(QuantType::I2_S, output.len(), weights, cols)?;
+    let blocks_per_row = cols / I2_S_BLOCK_ELEMENTS;
+    check_q8_block_len(
+        "gemv_i2_s_q8_0",
+        weights,
+        blocks_per_row * 4,
+        x_blocks.len(),
+    )?;
+    let raw_bytes = weights.as_bytes();
+    let payload_bytes = rows * blocks_per_row * I2_S_BLOCK_BYTES;
+    let scale = read_i2_s_trailer_scale(&raw_bytes[payload_bytes..]);
+    if scale == 0.0 {
+        output[..rows].fill(0.0);
+        return Ok(());
+    }
+    run_4row_parallel_gemv(
+        output,
+        &raw_bytes[..payload_bytes],
+        rows,
+        blocks_per_row * I2_S_BLOCK_BYTES,
+        x_blocks,
+        dot_i2_s_q8_0_4row,
+        dot_i2_s_q8_0_row,
+    );
+    for slot in &mut output[..rows] {
+        *slot *= scale;
+    }
+    Ok(())
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -1941,35 +2320,14 @@ fn dot_q6_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     (d * x_blk.d) * i32_to_f32(sumi)
 }
 
-const TQ1_LUT: [[i8; 5]; 256] = {
-    let mut table = [[0_i8; 5]; 256];
-    let mut b = 0_usize;
-    while b < 256 {
-        let mut cur = b;
-        let mut j = 0_usize;
-        while j < 5 {
-            let rem = match cur % 3 {
-                0 => 0_i8,
-                1 => 1_i8,
-                _ => 2_i8,
-            };
-            table[b][j] = rem - 1;
-            cur /= 3;
-            j += 1;
-        }
-        b += 1;
-    }
-    table
-};
-
 #[inline]
 fn unpack_tq1_0_lut(blk: &[u8], out: &mut [i8; TQ1_0_BLOCK_ELEMENTS]) -> f32 {
     let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
     for (i, &byte) in blk[2..53].iter().enumerate() {
         let base = i * 5;
-        out[base..base + 5].copy_from_slice(&TQ1_LUT[usize::from(byte)]);
+        out[base..base + 5].copy_from_slice(&crate::ime::TQ1_LUT[usize::from(byte)]);
     }
-    out[255] = TQ1_LUT[usize::from(blk[53])][0];
+    out[255] = crate::ime::TQ1_LUT[usize::from(blk[53])][0];
     d
 }
 
@@ -3107,15 +3465,12 @@ pub fn gemv_q4_k_q8_k(
     let (rows, _) = validate_q4_k_m_dimensions(output.len(), weights, cols)?;
     let blocks_per_row = cols / Q4_K_M_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q4_k_q8_k", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q4_K_M_BLOCK_BYTES,
-        0,
-        Q4_K_M_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q4_k_q8_k_4row_dispatch,
         dot_q4_k_q8_k_row_dispatch,
     );
@@ -3166,15 +3521,12 @@ pub fn gemv_q5_k_q8_k(
     let (rows, _) = validate_q5_k_dimensions(output.len(), weights, cols)?;
     let blocks_per_row = cols / Q5_K_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q5_k_q8_k", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q5_K_BLOCK_BYTES,
-        0,
-        Q5_K_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q5_k_q8_k_4row_dispatch,
         dot_q5_k_q8_k_row_dispatch,
     );
@@ -3195,15 +3547,12 @@ pub fn gemv_q6_k_q8_k(
     let (rows, _) = validate_q6_k_dimensions(output.len(), weights, cols)?;
     let blocks_per_row = cols / Q6_K_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_q6_k_q8_k", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * Q6_K_BLOCK_BYTES,
-        0,
-        Q6_K_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_q6_k_q8_k_4row_dispatch,
         dot_q6_k_q8_k_row_dispatch,
     );
@@ -3226,15 +3575,12 @@ pub fn gemv_tq1_0_q8_k(
         validate_quant_matvec_dimensions(QuantType::TQ1_0, output.len(), weights, cols)?;
     let blocks_per_row = cols / TQ1_0_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_tq1_0_q8_k", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * TQ1_0_BLOCK_BYTES,
-        0,
-        TQ1_0_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_tq1_0_q8_k_4row,
         dot_tq1_0_q8_k_row,
     );
@@ -3257,19 +3603,136 @@ pub fn gemv_tq2_0_q8_k(
         validate_quant_matvec_dimensions(QuantType::TQ2_0, output.len(), weights, cols)?;
     let blocks_per_row = cols / TQ2_0_BLOCK_ELEMENTS;
     check_q8_block_len("gemv_tq2_0_q8_k", weights, blocks_per_row, x_blocks.len())?;
-    run_4row_chunked_gemv(
+    run_4row_parallel_gemv(
         output,
         weights.as_bytes(),
         rows,
         blocks_per_row * TQ2_0_BLOCK_BYTES,
-        0,
-        TQ2_0_BLOCK_BYTES,
         x_blocks,
-        false,
         dot_tq2_0_q8_k_4row,
         dot_tq2_0_q8_k_row,
     );
     Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q4_K_M` weights using a shared [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q4_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_q4_k_q8_k(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q6_K` weights using a shared [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q6_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_q6_k_q8_k(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q5_K` weights using a shared [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q5_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_q5_k_q8_k(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q8_0` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q8_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_q8_0_q8_0(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q4_0` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q4_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_q4_0_q8_0(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q5_0` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q5_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_q5_0_q8_0(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `BitNet.cpp` `I2_S` weights using a shared
+/// [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_i2_s(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_i2_s_q8_0(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `TQ1_0` ternary weights using a shared
+/// [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_tq1_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_tq1_0_q8_k(output, weights, input.blocks())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `TQ2_0` ternary weights using a shared
+/// [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_tq2_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_tq2_0_q8_k(output, weights, input.blocks())
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -3823,5 +4286,190 @@ mod tests {
             quantize_row_q8_0_in_scratch(&x0, &mut tiny),
             Err(K3Error::TensorBoundsError { .. })
         ));
+    }
+
+    #[test]
+    fn test_wave1_quantized_input_reuse() {
+        let cols = 256_usize;
+        let mut x = vec![0.0_f32; cols];
+        let mut blk32 = [0.0_f32; 32];
+        for (i, slot) in blk32.iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            *slot = sign * (0.5_f32 + f32::from(u8::try_from(i % 17).unwrap_or(0)));
+        }
+        for chunk in x.chunks_exact_mut(32) {
+            chunk.copy_from_slice(&blk32);
+        }
+
+        let mut q8k_buf = QuantizedInputQ8K::with_capacity_elements(cols);
+        assert!(q8k_buf.is_empty());
+        let ptr_before = q8k_buf.quantize(&x).expect("q8k quantize").as_ptr();
+        assert_eq!(q8k_buf.len_elements(), cols);
+        assert_eq!(q8k_buf.num_blocks(), 1);
+        let ptr_after = q8k_buf.quantize(&x).expect("q8k reuse").as_ptr();
+        assert_eq!(
+            ptr_before, ptr_after,
+            "QuantizedInputQ8K reallocated in steady state"
+        );
+
+        let mut q8_0_buf = QuantizedInputQ8_0::with_capacity_elements(cols);
+        let q8_0_ptr_first = q8_0_buf.quantize(&x).expect("q8_0 quantize").as_ptr();
+        assert_eq!(q8_0_buf.len_elements(), cols);
+        assert_eq!(q8_0_buf.num_blocks(), 8);
+        let q8_0_ptr_second = q8_0_buf.quantize(&x).expect("q8_0 reuse").as_ptr();
+        assert_eq!(
+            q8_0_ptr_first, q8_0_ptr_second,
+            "QuantizedInputQ8_0 reallocated in steady state"
+        );
+
+        let mut ref_q8k = vec![BlockQ8K::ZERO; 1];
+        quantize_row_q8_k(&x, &mut ref_q8k).expect("ref q8k");
+        assert_eq!(q8k_buf.as_blocks(), &ref_q8k);
+        let mut ref_q8_0 = vec![BlockQ8_0::ZERO; 8];
+        quantize_row_q8_0_f32(&x, &mut ref_q8_0).expect("ref q8_0");
+        assert_eq!(q8_0_buf.as_blocks(), &ref_q8_0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates all 9 matvec_prequant_* entrypoints together"
+    )]
+    fn test_wave1_matvec_prequant_all() {
+        let cols = 256_usize;
+        let rows = 5_usize;
+        let mut x = vec![0.0_f32; cols];
+        for (i, slot) in x.iter_mut().enumerate() {
+            let sign = if i % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+            *slot = sign * (0.5_f32 + f32::from(u8::try_from(i % 17).unwrap_or(0)));
+        }
+        let q8k_buf = QuantizedInputQ8K::from_f32(&x).expect("q8k");
+        let q8_0_buf = QuantizedInputQ8_0::from_f32(&x).expect("q8_0");
+
+        // Build small deterministic weight tensors across all 9 prequant formats and verify parity.
+        let mut raw_q4k = vec![0_u8; rows * Q4_K_M_BLOCK_BYTES];
+        let mut raw_q5k = vec![0_u8; rows * Q5_K_BLOCK_BYTES];
+        let mut raw_q6k = vec![0_u8; rows * Q6_K_BLOCK_BYTES];
+        let mut raw_tq1 = vec![0_u8; rows * TQ1_0_BLOCK_BYTES];
+        let mut raw_tq2 = vec![0_u8; rows * TQ2_0_BLOCK_BYTES];
+        let mut raw_q4_0 = vec![0_u8; rows * 8 * Q4_0_BLOCK_BYTES];
+        let mut raw_q5_0 = vec![0_u8; rows * 8 * Q5_0_BLOCK_BYTES];
+        let mut raw_q8_0 = vec![0_u8; rows * 8 * Q8_0_BLOCK_BYTES];
+        let mut raw_i2s = vec![0_u8; rows * 2 * I2_S_BLOCK_BYTES + 32];
+
+        for row in 0..rows {
+            let d16 = (0x3400_u16 + u16::try_from(row * 16).unwrap_or(0)).to_le_bytes();
+            let q4k_b = &mut raw_q4k[row * Q4_K_M_BLOCK_BYTES..(row + 1) * Q4_K_M_BLOCK_BYTES];
+            q4k_b[0..2].copy_from_slice(&d16);
+            q4k_b[4..16].fill(0x11);
+            q4k_b[16..144].fill(u8::try_from((row * 29 + 3) % 251).unwrap_or(0));
+
+            let q5k_b = &mut raw_q5k[row * Q5_K_BLOCK_BYTES..(row + 1) * Q5_K_BLOCK_BYTES];
+            q5k_b[0..2].copy_from_slice(&d16);
+            q5k_b[4..16].fill(0x12);
+            q5k_b[48..176].fill(u8::try_from((row * 19 + 5) % 251).unwrap_or(0));
+
+            let q6k_b = &mut raw_q6k[row * Q6_K_BLOCK_BYTES..(row + 1) * Q6_K_BLOCK_BYTES];
+            q6k_b[208..210].copy_from_slice(&d16);
+            q6k_b[192..208].fill(3);
+            q6k_b[0..128].fill(u8::try_from((row * 13 + 7) % 251).unwrap_or(0));
+
+            let tq1_b = &mut raw_tq1[row * TQ1_0_BLOCK_BYTES..(row + 1) * TQ1_0_BLOCK_BYTES];
+            tq1_b[0..2].copy_from_slice(&d16);
+            tq1_b[2..53].fill(u8::try_from((row * 37 + 11) % 243).unwrap_or(0));
+            tq1_b[53] = u8::try_from(row % 3).unwrap_or(0);
+
+            let tq2_b = &mut raw_tq2[row * TQ2_0_BLOCK_BYTES..(row + 1) * TQ2_0_BLOCK_BYTES];
+            tq2_b[0..2].copy_from_slice(&d16);
+            tq2_b[2..66].fill(u8::try_from((row * 41 + 9) % 255).unwrap_or(0));
+
+            for b in 0..8 {
+                let idx = row * 8 + b;
+                let off4 = idx * Q4_0_BLOCK_BYTES;
+                raw_q4_0[off4..off4 + 2].copy_from_slice(&d16);
+                raw_q4_0[off4 + 2..off4 + 18].fill(u8::try_from((idx * 17 + 1) % 255).unwrap_or(0));
+
+                let off5 = idx * Q5_0_BLOCK_BYTES;
+                raw_q5_0[off5..off5 + 2].copy_from_slice(&d16);
+                raw_q5_0[off5 + 6..off5 + 22].fill(u8::try_from((idx * 23 + 3) % 255).unwrap_or(0));
+
+                let off8 = idx * Q8_0_BLOCK_BYTES;
+                raw_q8_0[off8..off8 + 2].copy_from_slice(&d16);
+                raw_q8_0[off8 + 2..off8 + 34].fill(u8::try_from((idx * 7 + 2) % 120).unwrap_or(1));
+            }
+            for b in 0..2 {
+                let off_i2 = (row * 2 + b) * I2_S_BLOCK_BYTES;
+                raw_i2s[off_i2..off_i2 + I2_S_BLOCK_BYTES]
+                    .fill(u8::try_from((row * 31 + b * 17) % 255).unwrap_or(0));
+            }
+        }
+        let trailer_start = rows * 2 * I2_S_BLOCK_BYTES;
+        raw_i2s[trailer_start..trailer_start + 4].copy_from_slice(&0.5_f32.to_le_bytes());
+
+        let mut out_a = vec![0.0_f32; rows];
+        let mut out_b = vec![0.0_f32; rows];
+        let shape = [rows, cols];
+
+        let tv_q4k = TensorView::from_bytes("q4k", QuantType::Q4_K_M, &shape, 0, &raw_q4k).unwrap();
+        matvec_prequant_q4_k(&mut out_a, &tv_q4k, &q8k_buf).unwrap();
+        gemv_q4_k_q8_k(&mut out_b, &tv_q4k, q8k_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_q5k = TensorView::from_bytes("q5k", QuantType::Q5_K, &shape, 0, &raw_q5k).unwrap();
+        matvec_prequant_q5_k(&mut out_a, &tv_q5k, &q8k_buf).unwrap();
+        gemv_q5_k_q8_k(&mut out_b, &tv_q5k, q8k_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_q6k = TensorView::from_bytes("q6k", QuantType::Q6_K, &shape, 0, &raw_q6k).unwrap();
+        matvec_prequant_q6_k(&mut out_a, &tv_q6k, &q8k_buf).unwrap();
+        gemv_q6_k_q8_k(&mut out_b, &tv_q6k, q8k_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_tq1 = TensorView::from_bytes("tq1", QuantType::TQ1_0, &shape, 0, &raw_tq1).unwrap();
+        matvec_prequant_tq1_0(&mut out_a, &tv_tq1, &q8k_buf).unwrap();
+        gemv_tq1_0_q8_k(&mut out_b, &tv_tq1, q8k_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_tq2 = TensorView::from_bytes("tq2", QuantType::TQ2_0, &shape, 0, &raw_tq2).unwrap();
+        matvec_prequant_tq2_0(&mut out_a, &tv_tq2, &q8k_buf).unwrap();
+        gemv_tq2_0_q8_k(&mut out_b, &tv_tq2, q8k_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_q4_0 =
+            TensorView::from_bytes("q4_0", QuantType::Q4_0, &shape, 0, &raw_q4_0).unwrap();
+        matvec_prequant_q4_0(&mut out_a, &tv_q4_0, &q8_0_buf).unwrap();
+        gemv_q4_0_q8_0(&mut out_b, &tv_q4_0, q8_0_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_q5_0 =
+            TensorView::from_bytes("q5_0", QuantType::Q5_0, &shape, 0, &raw_q5_0).unwrap();
+        matvec_prequant_q5_0(&mut out_a, &tv_q5_0, &q8_0_buf).unwrap();
+        gemv_q5_0_q8_0(&mut out_b, &tv_q5_0, q8_0_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_q8_0 =
+            TensorView::from_bytes("q8_0", QuantType::Q8_0, &shape, 0, &raw_q8_0).unwrap();
+        matvec_prequant_q8_0(&mut out_a, &tv_q8_0, &q8_0_buf).unwrap();
+        gemv_q8_0_q8_0(&mut out_b, &tv_q8_0, q8_0_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let tv_i2s = TensorView::from_bytes("i2s", QuantType::I2_S, &shape, 0, &raw_i2s).unwrap();
+        matvec_prequant_i2_s(&mut out_a, &tv_i2s, &q8_0_buf).unwrap();
+        gemv_i2_s_q8_0(&mut out_b, &tv_i2s, q8_0_buf.blocks()).unwrap();
+        assert_eq!(out_a, out_b);
+
+        let mut x_q8_f32 = Vec::with_capacity(cols);
+        for blk in q8_0_buf.blocks() {
+            for &q in &blk.qs {
+                x_q8_f32.push(f32::from(q) * blk.d);
+            }
+        }
+        crate::quant::vec_dot_i2_s(&mut out_b, &tv_i2s, &x_q8_f32).unwrap();
+        for (&got, &fp_ref) in out_a.iter().zip(&out_b) {
+            assert!(
+                (got - fp_ref).abs() <= 1e-4,
+                "matvec_prequant_i2_s got={got} vs exact q8 grid vec_dot_i2_s={fp_ref}"
+            );
+        }
     }
 }
