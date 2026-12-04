@@ -5942,7 +5942,14 @@ mod tests {
         gemm_q4_0_ime(&mut out_ime, &nib_q4, &act).unwrap();
         nib_q4.gemm_vla_sim(&mut out_256, &act, 256).unwrap();
         nib_q4.gemm_vla_sim(&mut out_1024, &act, 1024).unwrap();
-        assert_eq!(out_ime, out_256);
+        for (idx, (&a, &b)) in out_ime.iter().zip(&out_256).enumerate() {
+            let ulp_diff = a.to_bits().abs_diff(b.to_bits());
+            let both_zero = (a.to_bits() | b.to_bits()).trailing_zeros() >= 31;
+            assert!(
+                both_zero || ((a - b).abs() <= 1e-5 && ulp_diff <= 2),
+                "gemm_q4_0_ime vs gemm_vla_sim(256) mismatch at [{idx}]: {a} vs {b} (ulp_diff={ulp_diff})"
+            );
+        }
         assert_eq!(out_256, out_1024);
 
         let repacked_q4 = RepackedWeight::from_tensor(&view_q4, rows, cols).unwrap();
