@@ -143,22 +143,21 @@ fn build_synthetic_quant_tensor(quant: QuantType, rows: usize, cols: usize) -> V
         QuantType::TQ1_0 => {
             for b_idx in 0..(rows * blocks_per_row) {
                 let off = b_idx * TQ1_0_BLOCK_BYTES;
-                raw[off..off + 2]
-                    .copy_from_slice(&(0x3400_u16 + (b_idx % 32) as u16 * 8).to_le_bytes());
-                for (k, slot) in raw[off + 2..off + 53].iter_mut().enumerate() {
-                    *slot = ((b_idx * 37 + k * 19) % 243) as u8;
+                for (k, slot) in raw[off..off + 52].iter_mut().enumerate() {
+                    *slot = ((b_idx * 37 + k * 19) % 256) as u8;
                 }
-                raw[off + 53] = (b_idx % 3) as u8;
+                raw[off + 52..off + 54]
+                    .copy_from_slice(&(0x3400_u16 + (b_idx % 32) as u16 * 8).to_le_bytes());
             }
         }
         QuantType::TQ2_0 => {
             for b_idx in 0..(rows * blocks_per_row) {
                 let off = b_idx * TQ2_0_BLOCK_BYTES;
-                raw[off..off + 2]
-                    .copy_from_slice(&(0x3400_u16 + (b_idx % 32) as u16 * 8).to_le_bytes());
-                for (k, slot) in raw[off + 2..off + TQ2_0_BLOCK_BYTES].iter_mut().enumerate() {
+                for (k, slot) in raw[off..off + 64].iter_mut().enumerate() {
                     *slot = ((b_idx * 41 + k * 13) % 255) as u8;
                 }
+                raw[off + 64..off + 66]
+                    .copy_from_slice(&(0x3400_u16 + (b_idx % 32) as u16 * 8).to_le_bytes());
             }
         }
         QuantType::I2_S => {
@@ -366,21 +365,34 @@ fn test_stage2_large_parallel_prequant_gemv_and_half_i2s() {
         );
     }
     let mut blk_tq1 = [0_u8; TQ1_0_BLOCK_BYTES];
-    blk_tq1[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
-    for (i, slot) in blk_tq1[2..53].iter_mut().enumerate() {
-        *slot = (i * 11) as u8 % 243;
+    for (i, slot) in blk_tq1[..52].iter_mut().enumerate() {
+        *slot = (i * 11) as u8;
     }
-    blk_tq1[53] = 2;
+    blk_tq1[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes());
     let mut trits = [0_i8; 256];
     let d_tq1 = unpack_tq1_0_block_i8(&blk_tq1, &mut trits);
     assert!((d_tq1 - 1.0).abs() < 1e-6);
-    for i in 0..51 {
-        assert_eq!(
-            &trits[i * 5..i * 5 + 5],
-            &TQ1_LUT[usize::from(blk_tq1[2 + i])]
-        );
+    for m in 0..32 {
+        for n in 0..5 {
+            assert_eq!(trits[n * 32 + m], TQ1_LUT[usize::from(blk_tq1[m])][n]);
+        }
     }
-    assert_eq!(trits[255], 1);
+    for m in 0..16 {
+        for n in 0..5 {
+            assert_eq!(
+                trits[160 + n * 16 + m],
+                TQ1_LUT[usize::from(blk_tq1[32 + m])][n]
+            );
+        }
+    }
+    for j in 0..4 {
+        for n in 0..4 {
+            assert_eq!(
+                trits[240 + n * 4 + j],
+                TQ1_LUT[usize::from(blk_tq1[48 + j])][n]
+            );
+        }
+    }
 }
 
 #[test]

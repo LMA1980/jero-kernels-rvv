@@ -63,75 +63,71 @@ impl SimpleLcg {
 
 #[test]
 fn test_challenge_exhaustive_base3_unpack_all_256_bytes() {
+    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
     let mut block = [0u8; TQ1_0_BLOCK_BYTES];
-    // Scale = 1.0 (FP16 0x3C00)
-    block[0..2].copy_from_slice(&0x3C00_u16.to_le_bytes());
+    // Scale = 1.0 (FP16 0x3C00) at [52..54]
+    block[52..54].copy_from_slice(&0x3C00_u16.to_le_bytes());
 
     let mut out = [0_i8; TQ1_0_BLOCK_ELEMENTS];
 
-    // 1.1 Test all byte values 0..=255 across 5-trit positions
+    // 1.1 Test all byte values 0..=255 across qs[0..32] (32-element planes)
     for val in 0..=255_u8 {
-        for chunk in 0..51 {
-            block[2..53].fill(0);
-            block[2 + chunk] = val;
-            block[53] = 0;
+        for m in 0..32 {
+            block[..52].fill(0);
+            block[m] = val;
 
             let scale = unpack_tq1_0_block_i8(&block, &mut out);
             assert_eq!(scale, 1.0);
 
-            // Compute expected trits for `val`
-            let mut b = val;
-            let mut expected_trits = [0_i8; 5];
-            for t in &mut expected_trits {
-                *t = ((b % 3) as i8) - 1;
-                b /= 3;
-            }
-
-            // Verify the 5 trits in this chunk
-            let base = chunk * 5;
-            for j in 0..5 {
-                let trit = out[base + j];
+            for n in 0..5 {
+                let q = val.wrapping_mul(POW3[n]);
+                let expected = ((u16::from(q) * 3) >> 8) as i8 - 1;
+                let trit = out[n * 32 + m];
                 assert!(
                     trit == -1 || trit == 0 || trit == 1,
-                    "Trit out of {{-1, 0, 1}} for byte {val} at chunk {chunk}, offset {j}: {trit}"
+                    "Trit out of {{-1, 0, 1}} for byte {val} at m={m}, n={n}: {trit}"
                 );
                 assert_eq!(
-                    trit, expected_trits[j],
-                    "Trit mismatch for byte {val} at chunk {chunk}, offset {j}: got {trit}, expected {}",
-                    expected_trits[j]
+                    trit, expected,
+                    "Trit mismatch for byte {val} at m={m}, n={n}: got {trit}, expected {expected}"
                 );
             }
 
-            // Other chunks must be all -1 (since block bytes are 0, and (0 % 3) - 1 = -1)
-            for other_chunk in 0..51 {
-                if other_chunk != chunk {
-                    let other_base = other_chunk * 5;
-                    for j in 0..5 {
-                        assert_eq!(out[other_base + j], -1);
+            for other_m in 0..32 {
+                if other_m != m {
+                    for n in 0..5 {
+                        assert_eq!(out[n * 32 + other_m], -1);
                     }
                 }
             }
-            assert_eq!(out[255], -1);
+            for &tail in &out[160..] {
+                assert_eq!(tail, -1);
+            }
         }
     }
 
-    // 1.2 Test all byte values 0..=255 for the 54th byte (256th element, block[53])
+    // 1.2 Test all byte values 0..=255 across qs[32..48] and qh[48..52]
     for val in 0..=255_u8 {
-        block[2..53].fill(0);
-        block[53] = val;
-
-        let _ = unpack_tq1_0_block_i8(&block, &mut out);
-        let expected_last = ((val % 3) as i8) - 1;
-        assert!(
-            out[255] == -1 || out[255] == 0 || out[255] == 1,
-            "256th element out of bounds for byte {val}: {}",
-            out[255]
-        );
-        assert_eq!(
-            out[255], expected_last,
-            "256th element mismatch for byte {val}: got {}, expected {expected_last}",
-            out[255]
-        );
+        for m in 0..16 {
+            block[..52].fill(0);
+            block[32 + m] = val;
+            let _ = unpack_tq1_0_block_i8(&block, &mut out);
+            for n in 0..5 {
+                let q = val.wrapping_mul(POW3[n]);
+                let expected = ((u16::from(q) * 3) >> 8) as i8 - 1;
+                assert_eq!(out[160 + n * 16 + m], expected);
+            }
+        }
+        for j in 0..4 {
+            block[..52].fill(0);
+            block[48 + j] = val;
+            let _ = unpack_tq1_0_block_i8(&block, &mut out);
+            for n in 0..4 {
+                let q = val.wrapping_mul(POW3[n]);
+                let expected = ((u16::from(q) * 3) >> 8) as i8 - 1;
+                assert_eq!(out[240 + n * 4 + j], expected);
+            }
+        }
     }
 }
 
@@ -142,38 +138,34 @@ fn test_challenge_exhaustive_base3_unpack_all_256_bytes() {
 #[test]
 fn test_challenge_exhaustive_2bit_unpack_all_256_bytes() {
     let mut block = [0u8; TQ2_0_BLOCK_BYTES];
-    // Scale = 2.5 (FP16 0x4100)
-    block[0..2].copy_from_slice(&0x4100_u16.to_le_bytes());
+    // Scale = 2.5 (FP16 0x4100) at [64..66]
+    block[64..66].copy_from_slice(&0x4100_u16.to_le_bytes());
 
     let mut out = [0_i8; TQ2_0_BLOCK_ELEMENTS];
 
     for val in 0..=255_u8 {
         for byte_idx in 0..64 {
-            block[2..66].fill(0);
-            block[2 + byte_idx] = val;
+            block[..64].fill(0);
+            block[byte_idx] = val;
 
             let scale = unpack_tq2_0_block_i8(&block, &mut out);
             assert_eq!(scale, 2.5);
 
-            let expected_q0 = ((val & 0x03) as i8) - 1;
-            let expected_q1 = (((val >> 2) & 0x03) as i8) - 1;
-            let expected_q2 = (((val >> 4) & 0x03) as i8) - 1;
-            let expected_q3 = (((val >> 6) & 0x03) as i8) - 1;
+            let half = if byte_idx < 32 { 0 } else { 128 };
+            let m = byte_idx % 32;
+            for l in 0..4 {
+                let expected = (((val >> (l * 2)) & 0x03) as i8) - 1;
+                assert_eq!(out[half + l * 32 + m], expected);
+            }
 
-            let base = byte_idx * 4;
-            assert_eq!(out[base], expected_q0);
-            assert_eq!(out[base + 1], expected_q1);
-            assert_eq!(out[base + 2], expected_q2);
-            assert_eq!(out[base + 3], expected_q3);
-
-            // Other quants must be -1 (from 0x00)
+            // Other slots must be -1 (from 0x00)
             for other in 0..64 {
                 if other != byte_idx {
-                    let ob = other * 4;
-                    assert_eq!(out[ob], -1);
-                    assert_eq!(out[ob + 1], -1);
-                    assert_eq!(out[ob + 2], -1);
-                    assert_eq!(out[ob + 3], -1);
+                    let oh = if other < 32 { 0 } else { 128 };
+                    let om = other % 32;
+                    for l in 0..4 {
+                        assert_eq!(out[oh + l * 32 + om], -1);
+                    }
                 }
             }
         }
@@ -197,15 +189,15 @@ fn test_challenge_bitlinear_tq1_prime_and_irregular_shapes() {
             let total_bytes = total_blocks * TQ1_0_BLOCK_BYTES;
             let mut raw_bytes = vec![0u8; total_bytes];
 
-            // Fill blocks with arbitrary scales and base-3 bytes
+            // Fill blocks with arbitrary base-3 bytes and trailing scale
             for blk in 0..total_blocks {
                 let base = blk * TQ1_0_BLOCK_BYTES;
-                // Generate a random valid normal FP16 scale
-                let scale_bits = (rng.next_u32() % 0x7000 + 0x0400) as u16;
-                raw_bytes[base..base + 2].copy_from_slice(&scale_bits.to_le_bytes());
-                for i in 2..TQ1_0_BLOCK_BYTES {
+                for i in 0..52 {
                     raw_bytes[base + i] = rng.next_u8();
                 }
+                // Generate a random valid normal FP16 scale at [52..54]
+                let scale_bits = (rng.next_u32() % 0x7000 + 0x0400) as u16;
+                raw_bytes[base + 52..base + 54].copy_from_slice(&scale_bits.to_le_bytes());
             }
 
             let shape = [rows, cols];
@@ -264,11 +256,11 @@ fn test_challenge_bitlinear_tq2_prime_and_irregular_shapes() {
 
             for blk in 0..total_blocks {
                 let base = blk * TQ2_0_BLOCK_BYTES;
-                let scale_bits = (rng.next_u32() % 0x7000 + 0x0400) as u16;
-                raw_bytes[base..base + 2].copy_from_slice(&scale_bits.to_le_bytes());
-                for i in 2..TQ2_0_BLOCK_BYTES {
+                for i in 0..64 {
                     raw_bytes[base + i] = rng.next_u8();
                 }
+                let scale_bits = (rng.next_u32() % 0x7000 + 0x0400) as u16;
+                raw_bytes[base + 64..base + 66].copy_from_slice(&scale_bits.to_le_bytes());
             }
 
             let shape = [rows, cols];
@@ -380,11 +372,11 @@ fn test_challenge_bitlinear_large_multiblock_stress() {
     let mut raw_tq1 = vec![0u8; total_bytes_tq1];
     for blk in 0..(rows * 16) {
         let base = blk * TQ1_0_BLOCK_BYTES;
-        let scale_bits = (rng.next_u32() % 0x6000 + 0x0800) as u16;
-        raw_tq1[base..base + 2].copy_from_slice(&scale_bits.to_le_bytes());
-        for i in 2..TQ1_0_BLOCK_BYTES {
+        for i in 0..52 {
             raw_tq1[base + i] = rng.next_u8();
         }
+        let scale_bits = (rng.next_u32() % 0x6000 + 0x0800) as u16;
+        raw_tq1[base + 52..base + 54].copy_from_slice(&scale_bits.to_le_bytes());
     }
     let shape = [rows, cols];
     let view_tq1 = TensorView::from_bytes("large_w_tq1", QuantType::TQ1_0, &shape, 0, &raw_tq1)
@@ -395,11 +387,11 @@ fn test_challenge_bitlinear_large_multiblock_stress() {
     let mut raw_tq2 = vec![0u8; total_bytes_tq2];
     for blk in 0..(rows * 16) {
         let base = blk * TQ2_0_BLOCK_BYTES;
-        let scale_bits = (rng.next_u32() % 0x6000 + 0x0800) as u16;
-        raw_tq2[base..base + 2].copy_from_slice(&scale_bits.to_le_bytes());
-        for i in 2..TQ2_0_BLOCK_BYTES {
+        for i in 0..64 {
             raw_tq2[base + i] = rng.next_u8();
         }
+        let scale_bits = (rng.next_u32() % 0x6000 + 0x0800) as u16;
+        raw_tq2[base + 64..base + 66].copy_from_slice(&scale_bits.to_le_bytes());
     }
     let view_tq2 = TensorView::from_bytes("large_w_tq2", QuantType::TQ2_0, &shape, 0, &raw_tq2)
         .expect("large view");

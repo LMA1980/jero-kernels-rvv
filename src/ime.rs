@@ -15,7 +15,7 @@
 
 use jero_core::{K3Error, QuantType, TensorView};
 use std::ops::Range;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::quant::{
     I2_S_BLOCK_BYTES, I2_S_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS,
@@ -24,13 +24,13 @@ use crate::quant::{
 use crate::repack::Aligned128;
 pub use crate::repack::{PackedNibbleMatrix, gemm_q4_0_ime, gemm_q4_k_ime};
 
-/// Storage size in bytes of a single `TQ1_0` block (2B FP16 scale + 52B packed base-3 quants).
+/// Storage size in bytes of a single `TQ1_0` block (52B packed base-3 quants + 2B FP16 scale).
 pub const TQ1_0_BLOCK_BYTES: usize = 54;
 
 /// Number of scalar elements in a single `TQ1_0` block.
 pub const TQ1_0_BLOCK_ELEMENTS: usize = 256;
 
-/// Storage size in bytes of a single `TQ2_0` block (2B FP16 scale + 64B packed 2-bit quants).
+/// Storage size in bytes of a single `TQ2_0` block (64B packed 2-bit quants + 2B FP16 scale).
 pub const TQ2_0_BLOCK_BYTES: usize = 66;
 
 /// Number of scalar elements in a single `TQ2_0` block.
@@ -52,6 +52,7 @@ pub const IME_HARDWARE_PATH: bool = cfg!(all(target_arch = "riscv64", not(miri))
 
 static IME_TILE_CALLS: AtomicU64 = AtomicU64::new(0);
 static VECTOR_DOT_CALLS: AtomicU64 = AtomicU64::new(0);
+static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Monotonic count of `smt.vmadot` instructions issued by [`gemm_i8_ime`] in this process.
 #[must_use]
@@ -382,8 +383,26 @@ pub fn vlen_bytes() -> usize {
     }
 }
 
-/// Returns `true` when the calling thread executes on an `A100` (`VLEN = 1024`, `vlenb = 128`)
-/// core supporting `XSMTVDotII` (`smt.vpack.vv`, `smt.vmadot`).
+/// Enables or disables runtime dispatch to `A100` `XSMTVDotII` (`smt.vmadot`) kernels.
+///
+/// Passing `false` forces [`has_ime`], [`should_use_ime_for_batch`], and repacked GEMM kernels to
+/// route through the baseline RVV 1.0 fallback even when executing on an `A100` (`vlenb = 128`)
+/// core. Enabling (`true`) permits `XSMTVDotII` dispatch only when hardware `vlenb == 128` is
+/// actually present (`SIGILL`-safe).
+#[inline]
+pub fn set_ime_enabled(enabled: bool) {
+    IME_DISABLED.store(!enabled, Ordering::Relaxed);
+}
+
+/// Returns `true` when runtime `XSMTVDotII` (`IME`) dispatch is enabled (default `true`).
+#[must_use]
+#[inline]
+pub fn is_ime_enabled() -> bool {
+    !IME_DISABLED.load(Ordering::Relaxed)
+}
+
+/// Returns `true` when runtime IME dispatch is enabled and the calling thread executes on an
+/// `A100` (`VLEN = 1024`, `vlenb = 128`) core supporting `XSMTVDotII` (`smt.vpack.vv`, `smt.vmadot`).
 ///
 /// Queries the `vlenb` CSR on the calling core so threads migrating across heterogeneous `X100`
 /// (`vlenb = 32`) and `A100` (`vlenb = 128`) clusters never issue `0x6704102b` or `0xe304302b`
@@ -391,7 +410,7 @@ pub fn vlen_bytes() -> usize {
 #[must_use]
 #[inline]
 pub fn has_ime() -> bool {
-    vlen_bytes() == 128
+    is_ime_enabled() && vlen_bytes() == 128
 }
 
 /// Returns `true` when batch size `m` (`M >= 4`) justifies `8x16` `XSMTVDotII` (`smt.vmadot`)
@@ -418,7 +437,7 @@ pub(crate) fn is_vlen_1024() -> bool {
 pub fn ime_probe_exec() -> bool {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
-        if !is_vlen_1024() {
+        if vlen_bytes() != 128 {
             return false;
         }
         let a = [1_i8; TILE_BYTES];
@@ -589,36 +608,39 @@ pub fn gemm_i8_vector<F>(
     VECTOR_DOT_CALLS.fetch_add(calls, Ordering::Relaxed);
 }
 
-/// Compile-time lookup table mapping a packed base-3 `TQ1_0` byte to 5 signed trits in `{-1, 0, +1}`.
+/// Compile-time lookup table mapping a packed `TQ1_0` byte to 5 signed trits in `{-1, 0, +1}`
+/// using upstream `ggml-quants.c` base-3 fixed-point `pow3 = [1, 3, 9, 27, 81]` decoding.
 pub static TQ1_LUT: [[i8; 5]; 256] = {
+    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
     let mut table = [[0_i8; 5]; 256];
     let mut b = 0_usize;
     while b < 256 {
-        let mut cur = b;
-        let mut j = 0_usize;
-        while j < 5 {
-            let rem = match cur % 3 {
-                0 => 0_i8,
-                1 => 1_i8,
-                _ => 2_i8,
+        let byte = b.to_le_bytes()[0];
+        let mut n = 0_usize;
+        while n < 5 {
+            let q = byte.wrapping_mul(POW3[n]);
+            let xi = ((q as u16) * 3) >> 8;
+            table[b][n] = match xi {
+                0 => -1_i8,
+                1 => 0_i8,
+                _ => 1_i8,
             };
-            table[b][j] = rem - 1;
-            cur /= 3;
-            j += 1;
+            n += 1;
         }
         b += 1;
     }
     table
 };
 
-/// Unpacks a 54-byte `TQ1_0` block into 256 `i8` values in `{-1, 0, +1}`.
+/// Unpacks a 54-byte `TQ1_0` block (`ggml` `block_tq1_0`) into 256 `i8` values in `{-1, 0, +1}`.
 ///
 /// # Block Layout
-/// - `block[0..2]`: IEEE 754 half-precision (`f16`) little-endian block scale factor.
-/// - `block[2..53]`: 51 bytes containing 255 packed base-3 ternary values (5 values per byte, $3^5 = 243$).
-/// - `block[53]`: 1 byte containing the 256th ternary value.
+/// - `block[0..48]` (`qs`): 48 bytes encoding 240 base-3 values (`qs[0..32]` -> `0..160` in
+///   32-element planes `n * 32 + m`, `qs[32..48]` -> `160..240` in 16-element planes `160 + n * 16 + m`).
+/// - `block[48..52]` (`qh`): 4 bytes encoding the final 16 base-3 values (`240 + n * 4 + j`).
+/// - `block[52..54]` (`d`): IEEE 754 half-precision (`f16`) little-endian block scale factor.
 ///
-/// Each base-3 trit $t \in \{0, 1, 2\}$ is mapped to $t - 1 \in \{-1, 0, +1\}$ via [`TQ1_LUT`].
+/// Each byte decodes via [`TQ1_LUT`] matching `ggml-quants.c` `dequantize_row_tq1_0`.
 ///
 /// Returns the finite dequantization scale factor `f32`.
 #[must_use]
@@ -626,25 +648,41 @@ pub fn unpack_tq1_0_block_i8(
     block: &[u8; TQ1_0_BLOCK_BYTES],
     out: &mut [i8; TQ1_0_BLOCK_ELEMENTS],
 ) -> f32 {
-    let d_bits = u16::from_le_bytes([block[0], block[1]]);
+    let d_bits = u16::from_le_bytes([block[52], block[53]]);
     let scale = crate::f16_to_f32_finite(d_bits);
 
-    for (i, &byte) in block[2..53].iter().enumerate() {
-        let base = i * 5;
-        out[base..base + 5].copy_from_slice(&TQ1_LUT[usize::from(byte)]);
+    for (m, &byte) in block[..32].iter().enumerate() {
+        let trits = &TQ1_LUT[usize::from(byte)];
+        for (n, &t) in trits.iter().enumerate() {
+            out[n * 32 + m] = t;
+        }
     }
-    out[255] = TQ1_LUT[usize::from(block[53])][0];
+    for (m, &byte) in block[32..48].iter().enumerate() {
+        let trits = &TQ1_LUT[usize::from(byte)];
+        for (n, &t) in trits.iter().enumerate() {
+            out[160 + n * 16 + m] = t;
+        }
+    }
+    for (j, &byte) in block[48..52].iter().enumerate() {
+        let trits = &TQ1_LUT[usize::from(byte)];
+        for (n, &t) in trits.iter().take(4).enumerate() {
+            out[240 + n * 4 + j] = t;
+        }
+    }
 
     scale
 }
 
-/// Unpacks a 66-byte `TQ2_0` block into 256 `i8` values in `{-1, 0, +1}`.
+/// Unpacks a 66-byte `TQ2_0` block (`ggml` `block_tq2_0`) into 256 `i8` values in `{-1, 0, +1}`.
 ///
 /// # Block Layout
-/// - `block[0..2]`: IEEE 754 half-precision (`f16`) little-endian block scale factor.
-/// - `block[2..66]`: 64 bytes containing 256 packed 2-bit values (4 values per byte).
+/// - `block[0..64]` (`qs`): 64 bytes arranged as two 32-byte halves (`j in [0, 32]`), each holding
+///   four 32-element bit planes (`l in 0..4`): element `j * 4 + l * 32 + m` is stored in bits
+///   `(l * 2)..(l * 2 + 2)` of `block[j + m]`.
+/// - `block[64..66]` (`d`): IEEE 754 half-precision (`f16`) little-endian block scale factor.
 ///
-/// Each 2-bit value $q \in \{0, 1, 2\}$ is mapped to $q - 1 \in \{-1, 0, +1\}$.
+/// Each 2-bit value $q \in \{0, 1, 2\}$ is mapped to $q - 1 \in \{-1, 0, +1\}$ matching
+/// `ggml-quants.c` `dequantize_row_tq2_0`.
 ///
 /// Returns the finite dequantization scale factor `f32`.
 #[must_use]
@@ -652,20 +690,19 @@ pub fn unpack_tq2_0_block_i8(
     block: &[u8; TQ2_0_BLOCK_BYTES],
     out: &mut [i8; TQ2_0_BLOCK_ELEMENTS],
 ) -> f32 {
-    let d_bits = u16::from_le_bytes([block[0], block[1]]);
+    let d_bits = u16::from_le_bytes([block[64], block[65]]);
     let scale = crate::f16_to_f32_finite(d_bits);
 
-    for (i, &byte) in block[2..66].iter().enumerate() {
-        let base = i * 4;
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "quant shift-mask 0..=3 minus 1 fits in i8"
-        )]
-        {
-            out[base] = (((byte) & 0x03) as i8) - 1;
-            out[base + 1] = (((byte >> 2) & 0x03) as i8) - 1;
-            out[base + 2] = (((byte >> 4) & 0x03) as i8) - 1;
-            out[base + 3] = (((byte >> 6) & 0x03) as i8) - 1;
+    for j in [0_usize, 32] {
+        let base = j * 4;
+        for (m, &byte) in block[j..j + 32].iter().enumerate() {
+            #[expect(
+                clippy::cast_possible_wrap,
+                reason = "quant shift-mask 0..=3 minus 1 fits in i8"
+            )]
+            for l in 0..4 {
+                out[base + l * 32 + m] = (((byte >> (l * 2)) & 0x03) as i8) - 1;
+            }
         }
     }
 
@@ -790,17 +827,16 @@ pub fn convert_i2_s_blocks_to_tq2_0(
     unpack_i2_s_block_i8(blk0, &mut left);
     unpack_i2_s_block_i8(blk1, &mut right);
 
-    out[0..2].copy_from_slice(&scale_f16_bits.to_le_bytes());
-    for (i, chunk) in left
-        .chunks_exact(4)
-        .chain(right.chunks_exact(4))
-        .enumerate()
-    {
-        let q0 = (chunk[0] + 1).to_ne_bytes()[0] & 0x03;
-        let q1 = (chunk[1] + 1).to_ne_bytes()[0] & 0x03;
-        let q2 = (chunk[2] + 1).to_ne_bytes()[0] & 0x03;
-        let q3 = (chunk[3] + 1).to_ne_bytes()[0] & 0x03;
-        out[2 + i] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+    out[64..66].copy_from_slice(&scale_f16_bits.to_le_bytes());
+    for (half, src) in [&left, &right].into_iter().enumerate() {
+        let dst_off = half * 32;
+        for m in 0..32 {
+            let q0 = (src[m] + 1).to_ne_bytes()[0] & 0x03;
+            let q1 = (src[32 + m] + 1).to_ne_bytes()[0] & 0x03;
+            let q2 = (src[64 + m] + 1).to_ne_bytes()[0] & 0x03;
+            let q3 = (src[96 + m] + 1).to_ne_bytes()[0] & 0x03;
+            out[dst_off + m] = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+        }
     }
 }
 
@@ -1423,5 +1459,82 @@ mod tests {
         unpack_i2_s_block_i8(blk1, &mut expected1);
         assert_eq!(&unpacked_tq2[..128], &expected0[..]);
         assert_eq!(&unpacked_tq2[128..], &expected1[..]);
+    }
+
+    #[test]
+    fn ggml_tq1_0_and_tq2_0_exact_byte_layout_and_ime_override() {
+        // Independent ggml-quants.c scalar oracle for TQ1_0 (qs[0..48], qh[48..52], d[52..54])
+        const POW3: [u8; 6] = [1, 3, 9, 27, 81, 243];
+        let mut blk_tq1 = [0_u8; TQ1_0_BLOCK_BYTES];
+        for (i, slot) in blk_tq1[..52].iter_mut().enumerate() {
+            *slot = u8::try_from((i * 41 + 17) % 256).unwrap();
+        }
+        blk_tq1[52..54].copy_from_slice(&0x3800_u16.to_le_bytes()); // 0.5_f16
+
+        let mut expected_tq1 = [0_i8; TQ1_0_BLOCK_ELEMENTS];
+        let mut idx = 0_usize;
+        // qs[0..32]
+        for &pow in POW3.iter().take(5) {
+            for &b in blk_tq1.iter().take(32) {
+                let q = b.wrapping_mul(pow);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap();
+                expected_tq1[idx] = xi - 1;
+                idx += 1;
+            }
+        }
+        // qs[32..48]
+        for &pow in POW3.iter().take(5) {
+            for &b in &blk_tq1[32..48] {
+                let q = b.wrapping_mul(pow);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap();
+                expected_tq1[idx] = xi - 1;
+                idx += 1;
+            }
+        }
+        // qh[0..4] = blk_tq1[48..52]
+        for &pow in POW3.iter().take(4) {
+            for &b in &blk_tq1[48..52] {
+                let q = b.wrapping_mul(pow);
+                let xi = i8::try_from((u16::from(q) * 3) >> 8).unwrap();
+                expected_tq1[idx] = xi - 1;
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, 256);
+
+        let mut got_tq1 = [0_i8; TQ1_0_BLOCK_ELEMENTS];
+        let scale_tq1 = unpack_tq1_0_block_i8(&blk_tq1, &mut got_tq1);
+        assert!((scale_tq1 - 0.5).abs() < 1e-6);
+        assert_eq!(got_tq1, expected_tq1);
+
+        // Independent ggml-quants.c scalar oracle for TQ2_0 (qs[0..64], d[64..66])
+        let mut blk_tq2 = [0_u8; TQ2_0_BLOCK_BYTES];
+        for (i, slot) in blk_tq2[..64].iter_mut().enumerate() {
+            *slot = u8::try_from((i * 29 + 5) % 256).unwrap();
+        }
+        blk_tq2[64..66].copy_from_slice(&0x3C00_u16.to_le_bytes()); // 1.0_f16
+
+        let mut expected_tq2 = [0_i8; TQ2_0_BLOCK_ELEMENTS];
+        for j in [0_usize, 32] {
+            for l in 0..4 {
+                for m in 0..32 {
+                    let q = i8::try_from((blk_tq2[j + m] >> (l * 2)) & 0x03).unwrap();
+                    expected_tq2[j * 4 + l * 32 + m] = q - 1;
+                }
+            }
+        }
+        let mut got_tq2 = [0_i8; TQ2_0_BLOCK_ELEMENTS];
+        let scale_tq2 = unpack_tq2_0_block_i8(&blk_tq2, &mut got_tq2);
+        assert!((scale_tq2 - 1.0).abs() < 1e-6);
+        assert_eq!(got_tq2, expected_tq2);
+
+        // Runtime IME override contract (`set_ime_enabled(false)` disables `has_ime` & `should_use_ime_for_batch`)
+        let prev = is_ime_enabled();
+        set_ime_enabled(false);
+        assert!(!is_ime_enabled());
+        assert!(!has_ime());
+        assert!(!should_use_ime_for_batch(16));
+        set_ime_enabled(prev);
+        assert_eq!(is_ime_enabled(), prev);
     }
 }
