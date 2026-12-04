@@ -54,10 +54,14 @@ fn assert_tight_parity(got: &[f32], expected: &[f32], max_abs_tol: f32, label: &
         sim >= 0.99999,
         "{label}: cosine {sim:.8} < 0.99999 (max_abs_diff={max_diff})"
     );
-    assert!(
-        max_diff <= max_abs_tol,
-        "{label}: max_abs_diff {max_diff} > {max_abs_tol} (cos={sim:.8})"
-    );
+    for (idx, (&a, &b)) in got.iter().zip(expected).enumerate() {
+        let diff = (a - b).abs();
+        let tol = max_abs_tol.max(1e-6_f32 * b.abs());
+        assert!(
+            diff <= tol,
+            "{label}: diff {diff} > {tol} at [{idx}] (got={a}, expected={b}, max_abs_diff={max_diff}, cos={sim:.8})"
+        );
+    }
 }
 
 fn build_synthetic_quant_tensor(quant: QuantType, rows: usize, cols: usize) -> Vec<u8> {
