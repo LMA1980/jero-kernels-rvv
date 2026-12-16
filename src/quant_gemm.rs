@@ -1,0 +1,1363 @@
+//! Batched integer `Q8` (`X100` RVV) and `8x16` `XSMTVDotII` (`A100` IME) GEMM kernels plus
+//! shared [`PreQuantizedInput`] activation caching across sibling linear projections.
+
+use jero_core::{K3Error, QuantType, TensorView};
+#[cfg(not(miri))]
+use rayon::prelude::*;
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+use crate::f16_to_f32_finite;
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+use crate::ime::{TILE_C, TILE_K, TILE_M, TILE_N};
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+use crate::quant::{
+    I2_S_BLOCK_ELEMENTS, IQ4_NL_BLOCK_ELEMENTS, Q2_K_BLOCK_ELEMENTS, Q3_K_BLOCK_ELEMENTS,
+    Q4_1_BLOCK_ELEMENTS, Q5_0_BLOCK_ELEMENTS, Q5_1_BLOCK_ELEMENTS, unpack_i2_s_block_i8,
+    unpack_iq4_nl_block_i8, unpack_q2_k_block_i8, unpack_q3_k_block_i8, unpack_q4_1_block_i8,
+    unpack_q5_0_block_i8, unpack_q5_1_block_i8,
+};
+use crate::quant::{
+    dequantize_packed_row_bytes, dot_f32_4row_dispatch, dot_f32_dispatch, read_i2_s_trailer_scale,
+    validate_quant_matvec_dimensions, vec_dot_bf16, vec_dot_f16,
+};
+use crate::quant_iq::{
+    dot_iq1_m_q8_k_4row, dot_iq1_m_q8_k_row, dot_iq1_s_q8_k_4row, dot_iq1_s_q8_k_row,
+    dot_iq2_s_q8_k_4row, dot_iq2_s_q8_k_row, dot_iq2_xs_q8_k_4row, dot_iq2_xs_q8_k_row,
+    dot_iq2_xxs_q8_k_4row, dot_iq2_xxs_q8_k_row, dot_iq3_s_q8_k_4row, dot_iq3_s_q8_k_row,
+    dot_iq3_xxs_q8_k_4row, dot_iq3_xxs_q8_k_row, dot_iq4_xs_q8_k_4row, dot_iq4_xs_q8_k_row,
+    gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k, gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k,
+    gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_xs_q8_k,
+};
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+use crate::quant_iq::{
+    unpack_iq1_m_block_i8, unpack_iq1_s_block_i8, unpack_iq2_s_block_i8, unpack_iq2_xs_block_i8,
+    unpack_iq2_xxs_block_i8, unpack_iq3_s_block_i8, unpack_iq3_xxs_block_i8,
+    unpack_iq4_xs_block_i8,
+};
+use crate::quant_q8::{
+    BlockQ8_0, BlockQ8K, dot_i2_s_q8_0_4row, dot_i2_s_q8_0_row, dot_iq4_nl_q8_0_4row,
+    dot_iq4_nl_q8_0_row, dot_q2_k_q8_k_4row, dot_q2_k_q8_k_row, dot_q3_k_q8_k_4row,
+    dot_q3_k_q8_k_row, dot_q4_0_q8_0_4row, dot_q4_0_q8_0_row, dot_q4_1_q8_0_4row,
+    dot_q4_1_q8_0_row, dot_q4_k_q8_k_4row_dispatch, dot_q4_k_q8_k_row_dispatch, dot_q5_0_q8_0_4row,
+    dot_q5_0_q8_0_row, dot_q5_1_q8_0_4row, dot_q5_1_q8_0_row, dot_q5_k_q8_k_4row_dispatch,
+    dot_q5_k_q8_k_row_dispatch, dot_q6_k_q8_k_4row_dispatch, dot_q6_k_q8_k_row_dispatch,
+    dot_q8_0_q8_0_4row, dot_q8_0_q8_0_row, dot_tq1_0_q8_k_4row, dot_tq1_0_q8_k_row,
+    dot_tq2_0_q8_k_4row, dot_tq2_0_q8_k_row, gemv_i2_s_q8_0, gemv_iq4_nl_q8_0, gemv_q2_k_q8_k,
+    gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_1_q8_0, gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_1_q8_0,
+    gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_tq1_0_q8_k, gemv_tq2_0_q8_k,
+    quantize_row_q8_0, quantize_row_q8_k,
+};
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+use crate::repack::{Aligned128, QuantizedActQ8};
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+const IME_TILE_SUPER_ELEMS: usize = 256;
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+const IME_CHUNKS_PER_SUPER: usize = IME_TILE_SUPER_ELEMS / TILE_K;
+
+/// Reusable activation quantization cache shared across sibling linear projections (`Q/K/V`,
+/// `gate/up`, `MoE` projections) for both `M = 1` decode and `M >= 2` batched prefill.
+#[derive(Debug, Default)]
+pub struct PreQuantizedInput {
+    m: usize,
+    k: usize,
+    has_q8k: bool,
+    has_q8_0: bool,
+    #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+    has_act_ime: bool,
+    q8k: Vec<BlockQ8K>,
+    q8_0: Vec<BlockQ8_0>,
+    #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+    act_ime: QuantizedActQ8,
+}
+
+impl PreQuantizedInput {
+    /// Creates an empty reusable activation quantization cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Marks cached quantizations stale for a new token or batch without freeing capacity.
+    pub fn begin_batch(&mut self, m: usize, k: usize) {
+        self.m = m;
+        self.k = k;
+        self.has_q8k = false;
+        self.has_q8_0 = false;
+        #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+        {
+            self.has_act_ime = false;
+        }
+    }
+
+    /// Pre-quantizes `[m, k]` activations into `BlockQ8K` (or skips if already cached).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] when `k % 256 != 0` or `inputs.len() != m * k`.
+    pub fn prepare_q8k(
+        &mut self,
+        inputs: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<&[BlockQ8K], K3Error> {
+        if self.has_q8k && self.m == m && self.k == k {
+            return Ok(&self.q8k);
+        }
+        validate_batch_dims("PreQuantizedInput::prepare_q8k", inputs.len(), m, k, 256)?;
+        let b_per_row = k / 256;
+        self.q8k.resize(m * b_per_row, BlockQ8K::ZERO);
+        for tok in 0..m {
+            let x_row = &inputs[tok * k..(tok + 1) * k];
+            let q_row = &mut self.q8k[tok * b_per_row..(tok + 1) * b_per_row];
+            quantize_row_q8_k(x_row, q_row)?;
+        }
+        self.m = m;
+        self.k = k;
+        self.has_q8k = true;
+        Ok(&self.q8k)
+    }
+
+    /// Pre-quantizes `[m, k]` activations into `BlockQ8_0` (or skips if already cached).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::TensorBoundsError`] when `k % 32 != 0` or `inputs.len() != m * k`.
+    pub fn prepare_q8_0(
+        &mut self,
+        inputs: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<&[BlockQ8_0], K3Error> {
+        if self.has_q8_0 && self.m == m && self.k == k {
+            return Ok(&self.q8_0);
+        }
+        validate_batch_dims("PreQuantizedInput::prepare_q8_0", inputs.len(), m, k, 32)?;
+        let b_per_row = k / 32;
+        self.q8_0.resize(m * b_per_row, BlockQ8_0::ZERO);
+        for tok in 0..m {
+            let x_row = &inputs[tok * k..(tok + 1) * k];
+            let q_row = &mut self.q8_0[tok * b_per_row..(tok + 1) * b_per_row];
+            quantize_row_q8_0(x_row, q_row)?;
+        }
+        self.m = m;
+        self.k = k;
+        self.has_q8_0 = true;
+        Ok(&self.q8_0)
+    }
+
+    #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+    pub(crate) fn prepare_act_ime(
+        &mut self,
+        inputs: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<&QuantizedActQ8, K3Error> {
+        if self.has_act_ime && self.m == m && self.k == k {
+            return Ok(&self.act_ime);
+        }
+        self.act_ime.quantize_into(inputs, m, k)?;
+        self.m = m;
+        self.k = k;
+        self.has_act_ime = true;
+        Ok(&self.act_ime)
+    }
+}
+
+fn validate_batch_dims(
+    name: &str,
+    inputs_len: usize,
+    m: usize,
+    k: usize,
+    align: usize,
+) -> Result<(), K3Error> {
+    if m == 0 || k == 0 || inputs_len != m * k || k % align != 0 {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: name.to_owned(),
+            offset: 0,
+            byte_len: inputs_len * size_of::<f32>(),
+            buffer_len: m * k * size_of::<f32>(),
+            reason: format!(
+                "{name}: invalid batch m={m}, k={k} (align {align}), inputs len={inputs_len}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+const fn quant_uses_q8k(quant: QuantType) -> Option<bool> {
+    match quant {
+        QuantType::Q4_K_M
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::Q2_K
+        | QuantType::Q3_K
+        | QuantType::TQ1_0
+        | QuantType::TQ2_0
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ4_XS => Some(true),
+        QuantType::Q4_0
+        | QuantType::Q4_1
+        | QuantType::Q5_0
+        | QuantType::Q5_1
+        | QuantType::Q8_0
+        | QuantType::IQ4_NL
+        | QuantType::I2_S => Some(false),
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_1 | QuantType::MXFP4 => {
+            None
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[inline]
+fn adaptive_n_chunk(n: usize) -> usize {
+    let threads = rayon::current_num_threads().max(1);
+    n.div_ceil(threads * 2).clamp(16, 128).next_multiple_of(8)
+}
+
+#[cfg(not(miri))]
+fn scatter_n_chunks(output: &mut [f32], n: usize, m: usize, chunk_sz: usize, chunks: &[Vec<f32>]) {
+    for (c_idx, chunk) in chunks.iter().enumerate() {
+        let n_start = c_idx * chunk_sz;
+        let w = (n - n_start).min(chunk_sz);
+        for tok in 0..m {
+            let dst_off = tok * n + n_start;
+            let src_off = tok * w;
+            output[dst_off..dst_off + w].copy_from_slice(&chunk[src_off..src_off + w]);
+        }
+    }
+}
+
+#[cfg_attr(
+    miri,
+    expect(unused_variables, reason = "rayon threshold not needed under miri")
+)]
+fn dispatch_adaptive_n_chunks<F>(
+    output: &mut [f32],
+    m: usize,
+    n: usize,
+    compute_n_tile: F,
+) -> Result<(), K3Error>
+where
+    F: Fn(usize, usize, &mut [f32]) -> Result<(), K3Error> + Sync,
+{
+    #[cfg(not(miri))]
+    if rayon::current_num_threads() > 1 {
+        let chunk_sz = adaptive_n_chunk(n);
+        if n > chunk_sz || m * n >= 64 {
+            if m == 1 {
+                output.par_chunks_mut(chunk_sz).enumerate().try_for_each(
+                    |(c_idx, out_chunk)| {
+                        compute_n_tile(c_idx * chunk_sz, out_chunk.len(), out_chunk)
+                    },
+                )?;
+                return Ok(());
+            }
+            let n_chunks = n.div_ceil(chunk_sz);
+            let chunks: Vec<Vec<f32>> = (0..n_chunks)
+                .into_par_iter()
+                .map(|c_idx| {
+                    let n_start = c_idx * chunk_sz;
+                    let chunk_n = (n - n_start).min(chunk_sz);
+                    let mut local = vec![0.0_f32; m * chunk_n];
+                    compute_n_tile(n_start, chunk_n, &mut local)?;
+                    Ok(local)
+                })
+                .collect::<Result<Vec<_>, K3Error>>()?;
+            scatter_n_chunks(output, n, m, chunk_sz, &chunks);
+            return Ok(());
+        }
+    }
+
+    compute_n_tile(0, n, output)
+}
+
+/// Computes batched/single matrix multiplication using a caller-owned [`PreQuantizedInput`]
+/// cache to avoid re-quantizing shared activations (`Q/K/V`, `gate/up`).
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid shapes or [`K3Error::CapabilityMismatch`] on
+/// unsupported quant formats (`Q8_1`, `MXFP4`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches M=1 GEMV, X100 Q8 RVV GEMM, A100 IME GEMM, and dense float fallback cleanly"
+)]
+pub fn matmul_prequant_q8_parallel(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    inputs: &[f32],
+    prequant: &mut PreQuantizedInput,
+    m: usize,
+) -> Result<(), K3Error> {
+    let quant = weights.quant();
+    if matches!(quant, QuantType::Q8_1 | QuantType::MXFP4) {
+        return Err(K3Error::unsupported_tensor_quant(
+            "matmul",
+            weights.name(),
+            quant,
+        ));
+    }
+    if m == 0
+        || inputs.is_empty()
+        || output.is_empty()
+        || inputs.len() % m != 0
+        || output.len() % m != 0
+    {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "matmul_prequant_q8_parallel".to_owned(),
+            offset: 0,
+            byte_len: size_of_val(output),
+            buffer_len: size_of_val(inputs),
+            reason: format!(
+                "invalid batch m={m}, output len={}, inputs len={}",
+                output.len(),
+                inputs.len()
+            ),
+        });
+    }
+    let n = output.len() / m;
+    let k = inputs.len() / m;
+    let _ = validate_quant_matvec_dimensions(quant, n, weights, k)?;
+
+    if m == 1 {
+        return match quant {
+            QuantType::F16 => vec_dot_f16(output, weights, inputs),
+            QuantType::BF16 => vec_dot_bf16(output, weights, inputs),
+            QuantType::F32 => {
+                let raw = weights.as_bytes();
+                let stride = k * 4;
+                let mut w_row = vec![0.0_f32; k];
+                for (r, out_slot) in output.iter_mut().enumerate().take(n) {
+                    dequantize_packed_row_bytes(
+                        weights.name(),
+                        QuantType::F32,
+                        &raw[r * stride..(r + 1) * stride],
+                        k,
+                        1.0,
+                        &mut w_row,
+                    )?;
+                    *out_slot = dot_f32_dispatch(&w_row, inputs);
+                }
+                return Ok(());
+            }
+            QuantType::I2_S => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_i2_s_q8_0(output, weights, q)
+            }
+            QuantType::Q4_0 => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_q4_0_q8_0(output, weights, q)
+            }
+            QuantType::Q4_1 => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_q4_1_q8_0(output, weights, q)
+            }
+            QuantType::Q5_0 => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_q5_0_q8_0(output, weights, q)
+            }
+            QuantType::Q5_1 => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_q5_1_q8_0(output, weights, q)
+            }
+            QuantType::Q8_0 => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_q8_0_q8_0(output, weights, q)
+            }
+            QuantType::IQ4_NL => {
+                let q = prequant.prepare_q8_0(inputs, 1, k)?;
+                gemv_iq4_nl_q8_0(output, weights, q)
+            }
+            QuantType::Q2_K => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_q2_k_q8_k(output, weights, q)
+            }
+            QuantType::Q3_K => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_q3_k_q8_k(output, weights, q)
+            }
+            QuantType::Q4_K_M => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_q4_k_q8_k(output, weights, q)
+            }
+            QuantType::Q5_K => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_q5_k_q8_k(output, weights, q)
+            }
+            QuantType::Q6_K => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_q6_k_q8_k(output, weights, q)
+            }
+            QuantType::TQ1_0 => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_tq1_0_q8_k(output, weights, q)
+            }
+            QuantType::TQ2_0 => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_tq2_0_q8_k(output, weights, q)
+            }
+            QuantType::IQ2_XXS => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq2_xxs_q8_k(output, weights, q)
+            }
+            QuantType::IQ2_XS => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq2_xs_q8_k(output, weights, q)
+            }
+            QuantType::IQ2_S => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq2_s_q8_k(output, weights, q)
+            }
+            QuantType::IQ3_XXS => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq3_xxs_q8_k(output, weights, q)
+            }
+            QuantType::IQ3_S => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq3_s_q8_k(output, weights, q)
+            }
+            QuantType::IQ1_S => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq1_s_q8_k(output, weights, q)
+            }
+            QuantType::IQ1_M => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq1_m_q8_k(output, weights, q)
+            }
+            QuantType::IQ4_XS => {
+                let q = prequant.prepare_q8k(inputs, 1, k)?;
+                gemv_iq4_xs_q8_k(output, weights, q)
+            }
+            QuantType::Q8_1 | QuantType::MXFP4 => unreachable!("rejected above"),
+        };
+    }
+
+    let raw_bytes = weights.as_bytes();
+    let block_elems = quant.block_elements();
+    let block_bytes = quant.block_bytes();
+    let row_stride_bytes = (k / block_elems) * block_bytes;
+    let payload_bytes = n * row_stride_bytes;
+    let i2_s_scale = if quant == QuantType::I2_S {
+        read_i2_s_trailer_scale(&raw_bytes[payload_bytes..])
+    } else {
+        1.0_f32
+    };
+    if quant == QuantType::I2_S && i2_s_scale == 0.0 {
+        output.fill(0.0);
+        return Ok(());
+    }
+
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if crate::ime::has_ime() && m >= 4 && quant_uses_q8k(quant).is_some() {
+        let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
+        return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
+            execute_ime_gemm_chunk(
+                quant,
+                raw_bytes,
+                row_stride_bytes,
+                i2_s_scale,
+                n_start,
+                chunk_n,
+                act_ime,
+                dst,
+            );
+            Ok(())
+        });
+    }
+
+    match quant_uses_q8k(quant) {
+        Some(true) => {
+            let x_all = prequant.prepare_q8k(inputs, m, k)?;
+            let b_per_row = k / 256;
+            dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
+                execute_q8k_gemm_chunk(
+                    quant,
+                    raw_bytes,
+                    row_stride_bytes,
+                    n_start,
+                    chunk_n,
+                    m,
+                    b_per_row,
+                    x_all,
+                    dst,
+                );
+                Ok(())
+            })
+        }
+        Some(false) => {
+            let x_all = prequant.prepare_q8_0(inputs, m, k)?;
+            let b_per_row = k / 32;
+            dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
+                execute_q8_0_gemm_chunk(
+                    quant,
+                    raw_bytes,
+                    row_stride_bytes,
+                    i2_s_scale,
+                    n_start,
+                    chunk_n,
+                    m,
+                    b_per_row,
+                    x_all,
+                    dst,
+                );
+                Ok(())
+            })
+        }
+        None => {
+            // F16 / BF16 batched dense path
+            dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
+                const K_TILE: usize = 256;
+                let mut w_tile = [[0.0_f32; K_TILE]; 4];
+                let mut m_start = 0_usize;
+                while m_start < m {
+                    let m_tile = (m - m_start).min(8);
+                    let mut row_idx = 0_usize;
+                    while row_idx < chunk_n {
+                        let r_rem = (chunk_n - row_idx).min(4);
+                        let mut acc = [[0.0_f32; 4]; 8];
+                        let mut col = 0_usize;
+                        while col < k {
+                            let c_len = (k - col).min(K_TILE);
+                            let c_bytes = (c_len / block_elems) * block_bytes;
+                            let c_blk_off = (col / block_elems) * block_bytes;
+                            for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
+                                let row_off =
+                                    (n_start + row_idx + j) * row_stride_bytes + c_blk_off;
+                                dequantize_packed_row_bytes(
+                                    weights.name(),
+                                    quant,
+                                    &raw_bytes[row_off..row_off + c_bytes],
+                                    c_len,
+                                    1.0,
+                                    &mut w_slot[..c_len],
+                                )?;
+                            }
+                            for (tok, row_acc) in acc.iter_mut().enumerate().take(m_tile) {
+                                let x_off = (m_start + tok) * k + col;
+                                let x_slice = &inputs[x_off..x_off + c_len];
+                                if r_rem == 4 {
+                                    let dots = dot_f32_4row_dispatch(
+                                        &w_tile[0][..c_len],
+                                        &w_tile[1][..c_len],
+                                        &w_tile[2][..c_len],
+                                        &w_tile[3][..c_len],
+                                        x_slice,
+                                    );
+                                    for j in 0..4 {
+                                        row_acc[j] += dots[j];
+                                    }
+                                } else {
+                                    for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
+                                        row_acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
+                                    }
+                                }
+                            }
+                            col += c_len;
+                        }
+                        for (tok, row_acc) in acc.iter().enumerate().take(m_tile) {
+                            let dst_off = (m_start + tok) * chunk_n + row_idx;
+                            dst[dst_off..dst_off + r_rem].copy_from_slice(&row_acc[..r_rem]);
+                        }
+                        row_idx += r_rem;
+                    }
+                    m_start += m_tile;
+                }
+                Ok(())
+            })
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper dispatching 4-row integer Q8K batch products across all K/IQ/TQ types"
+)]
+fn execute_q8k_gemm_chunk(
+    quant: QuantType,
+    raw_bytes: &[u8],
+    row_stride_bytes: usize,
+    n_start: usize,
+    chunk_n: usize,
+    m: usize,
+    b_per_row: usize,
+    x_all: &[BlockQ8K],
+    dst: &mut [f32],
+) {
+    type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8K]) -> [f32; 4];
+    type Fn1 = fn(&[u8], &[BlockQ8K]) -> f32;
+    let (k4, k1): (Fn4, Fn1) = match quant {
+        QuantType::Q4_K_M => (dot_q4_k_q8_k_4row_dispatch, dot_q4_k_q8_k_row_dispatch),
+        QuantType::Q5_K => (dot_q5_k_q8_k_4row_dispatch, dot_q5_k_q8_k_row_dispatch),
+        QuantType::Q6_K => (dot_q6_k_q8_k_4row_dispatch, dot_q6_k_q8_k_row_dispatch),
+        QuantType::Q2_K => (dot_q2_k_q8_k_4row, dot_q2_k_q8_k_row),
+        QuantType::Q3_K => (dot_q3_k_q8_k_4row, dot_q3_k_q8_k_row),
+        QuantType::TQ1_0 => (dot_tq1_0_q8_k_4row, dot_tq1_0_q8_k_row),
+        QuantType::TQ2_0 => (dot_tq2_0_q8_k_4row, dot_tq2_0_q8_k_row),
+        QuantType::IQ2_XXS => (dot_iq2_xxs_q8_k_4row, dot_iq2_xxs_q8_k_row),
+        QuantType::IQ2_XS => (dot_iq2_xs_q8_k_4row, dot_iq2_xs_q8_k_row),
+        QuantType::IQ2_S => (dot_iq2_s_q8_k_4row, dot_iq2_s_q8_k_row),
+        QuantType::IQ3_XXS => (dot_iq3_xxs_q8_k_4row, dot_iq3_xxs_q8_k_row),
+        QuantType::IQ3_S => (dot_iq3_s_q8_k_4row, dot_iq3_s_q8_k_row),
+        QuantType::IQ1_S => (dot_iq1_s_q8_k_4row, dot_iq1_s_q8_k_row),
+        QuantType::IQ1_M => (dot_iq1_m_q8_k_4row, dot_iq1_m_q8_k_row),
+        QuantType::IQ4_XS => (dot_iq4_xs_q8_k_4row, dot_iq4_xs_q8_k_row),
+        _ => unreachable!("handled by quant_uses_q8k"),
+    };
+
+    let mut row_idx = 0_usize;
+    while row_idx + 4 <= chunk_n {
+        let base = (n_start + row_idx) * row_stride_bytes;
+        let r0 = &raw_bytes[base..base + row_stride_bytes];
+        let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+        let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+        let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+        for tok in 0..m {
+            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+            let dots = k4(r0, r1, r2, r3, x_tok);
+            let out_off = tok * chunk_n + row_idx;
+            dst[out_off..out_off + 4].copy_from_slice(&dots);
+        }
+        row_idx += 4;
+    }
+    while row_idx < chunk_n {
+        let base = (n_start + row_idx) * row_stride_bytes;
+        let r = &raw_bytes[base..base + row_stride_bytes];
+        for tok in 0..m {
+            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+            dst[tok * chunk_n + row_idx] = k1(r, x_tok);
+        }
+        row_idx += 1;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper dispatching 4-row integer Q8_0 batch products"
+)]
+fn execute_q8_0_gemm_chunk(
+    quant: QuantType,
+    raw_bytes: &[u8],
+    row_stride_bytes: usize,
+    i2_s_scale: f32,
+    n_start: usize,
+    chunk_n: usize,
+    m: usize,
+    b_per_row: usize,
+    x_all: &[BlockQ8_0],
+    dst: &mut [f32],
+) {
+    type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8_0]) -> [f32; 4];
+    type Fn1 = fn(&[u8], &[BlockQ8_0]) -> f32;
+    let (k4, k1): (Fn4, Fn1) = match quant {
+        QuantType::Q4_0 => (dot_q4_0_q8_0_4row, dot_q4_0_q8_0_row),
+        QuantType::Q5_0 => (dot_q5_0_q8_0_4row, dot_q5_0_q8_0_row),
+        QuantType::Q8_0 => (dot_q8_0_q8_0_4row, dot_q8_0_q8_0_row),
+        QuantType::Q4_1 => (dot_q4_1_q8_0_4row, dot_q4_1_q8_0_row),
+        QuantType::Q5_1 => (dot_q5_1_q8_0_4row, dot_q5_1_q8_0_row),
+        QuantType::IQ4_NL => (dot_iq4_nl_q8_0_4row, dot_iq4_nl_q8_0_row),
+        QuantType::I2_S => (dot_i2_s_q8_0_4row, dot_i2_s_q8_0_row),
+        _ => unreachable!("handled by quant_uses_q8k"),
+    };
+
+    let scale_mul = if quant == QuantType::I2_S {
+        i2_s_scale
+    } else {
+        1.0
+    };
+    let mut row_idx = 0_usize;
+    while row_idx + 4 <= chunk_n {
+        let base = (n_start + row_idx) * row_stride_bytes;
+        let r0 = &raw_bytes[base..base + row_stride_bytes];
+        let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+        let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+        let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+        for tok in 0..m {
+            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+            let mut dots = k4(r0, r1, r2, r3, x_tok);
+            if (scale_mul - 1.0).abs() > f32::EPSILON {
+                for v in &mut dots {
+                    *v *= scale_mul;
+                }
+            }
+            let out_off = tok * chunk_n + row_idx;
+            dst[out_off..out_off + 4].copy_from_slice(&dots);
+        }
+        row_idx += 4;
+    }
+    while row_idx < chunk_n {
+        let base = (n_start + row_idx) * row_stride_bytes;
+        let r = &raw_bytes[base..base + row_stride_bytes];
+        for tok in 0..m {
+            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+            dst[tok * chunk_n + row_idx] = k1(r, x_tok) * scale_mul;
+        }
+        row_idx += 1;
+    }
+}
+
+/// Unpacks one `256`-element slice (or full row tail on `128`/`32`-elem formats) across up to 8 rows
+/// into `16` `8x16` `i8` B-tiles and per-chunk `(scale, min)` arrays for `A100` `smt.vmadot`.
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[allow(
+    clippy::too_many_lines,
+    clippy::too_many_arguments,
+    reason = "uniform 8x16 IME tile unpacker across all 22 quantized block formats"
+)]
+pub(crate) fn unpack_super_block_to_ime_tiles(
+    quant: QuantType,
+    raw_bytes: &[u8],
+    row_stride_bytes: usize,
+    i2_s_scale: f32,
+    row_start: usize,
+    r_count: usize,
+    k_elem_start: usize,
+    k_elems: usize,
+    b_tiles: &mut [Aligned128; IME_CHUNKS_PER_SUPER],
+    w_scales16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
+    w_mins16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
+) -> bool {
+    for tile in b_tiles.iter_mut() {
+        tile.0.fill(0);
+    }
+    for s in w_scales16.iter_mut() {
+        s.fill(0.0);
+    }
+    for m in w_mins16.iter_mut() {
+        m.fill(0.0);
+    }
+
+    let mut has_any_min = false;
+    let blk_elems = quant.block_elements();
+    let blk_bytes = quant.block_bytes();
+    let b_start = k_elem_start / blk_elems;
+    let n_blks = k_elems / blk_elems;
+
+    let mut q_i8 = [0_i8; 256];
+    for j in 0..r_count {
+        let row_off = (row_start + j) * row_stride_bytes;
+        for bi in 0..n_blks {
+            let off = row_off + (b_start + bi) * blk_bytes;
+            let blk = &raw_bytes[off..off + blk_bytes];
+            let chunk_base = (bi * blk_elems) / TILE_K;
+            match quant {
+                QuantType::Q4_0 => {
+                    let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
+                    for l in 0..16 {
+                        let b = blk[2 + l];
+                        q_i8[l] = i8::from_ne_bytes([b & 0x0f]) - 8;
+                        q_i8[16 + l] = i8::from_ne_bytes([b >> 4]) - 8;
+                    }
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                }
+                QuantType::Q4_1 => {
+                    has_any_min = true;
+                    let (d, mn) = unpack_q4_1_block_i8(
+                        blk.try_into().expect("Q4_1 block len"),
+                        (&mut q_i8[..Q4_1_BLOCK_ELEMENTS]).try_into().unwrap(),
+                    );
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                    w_mins16[chunk_base][j] = -mn;
+                    w_mins16[chunk_base + 1][j] = -mn;
+                }
+                QuantType::Q5_0 => {
+                    let d = unpack_q5_0_block_i8(
+                        blk.try_into().expect("Q5_0 block len"),
+                        (&mut q_i8[..Q5_0_BLOCK_ELEMENTS]).try_into().unwrap(),
+                    );
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                }
+                QuantType::Q5_1 => {
+                    has_any_min = true;
+                    let (d, mn) = unpack_q5_1_block_i8(
+                        blk.try_into().expect("Q5_1 block len"),
+                        (&mut q_i8[..Q5_1_BLOCK_ELEMENTS]).try_into().unwrap(),
+                    );
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                    w_mins16[chunk_base][j] = -mn;
+                    w_mins16[chunk_base + 1][j] = -mn;
+                }
+                QuantType::Q8_0 => {
+                    let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
+                    for (l, &b) in blk[2..34].iter().enumerate() {
+                        q_i8[l] = i8::from_ne_bytes([b]);
+                    }
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                }
+                QuantType::IQ4_NL => {
+                    let d = unpack_iq4_nl_block_i8(
+                        blk.try_into().expect("IQ4_NL block len"),
+                        (&mut q_i8[..IQ4_NL_BLOCK_ELEMENTS]).try_into().unwrap(),
+                    );
+                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    w_scales16[chunk_base][j] = d;
+                    w_scales16[chunk_base + 1][j] = d;
+                }
+                QuantType::I2_S => {
+                    unpack_i2_s_block_i8(
+                        blk.try_into().expect("I2_S block len"),
+                        (&mut q_i8[..I2_S_BLOCK_ELEMENTS]).try_into().unwrap(),
+                    );
+                    for c in 0..8 {
+                        fill_row_chunk(&q_i8[c * 16..(c + 1) * 16], j, chunk_base + c, b_tiles);
+                        w_scales16[chunk_base + c][j] = i2_s_scale;
+                    }
+                }
+                QuantType::Q4_K_M => {
+                    has_any_min = true;
+                    let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
+                    let dmin = f16_to_f32_finite(u16::from_le_bytes([blk[2], blk[3]]));
+                    let (sc, mn) = crate::quant_q8::unpack_q4_q5_k_scales_mins(&blk[4..16]);
+                    for ch in 0..4 {
+                        let q_slice = &blk[16 + ch * 32..48 + ch * 32];
+                        for l in 0..32 {
+                            q_i8[ch * 64 + l] = i8::from_ne_bytes([q_slice[l] & 0x0f]);
+                            q_i8[ch * 64 + 32 + l] = i8::from_ne_bytes([q_slice[l] >> 4]);
+                        }
+                    }
+                    for sb32 in 0..8 {
+                        let dl = d * f32::from(sc[sb32]);
+                        let ml = dmin * f32::from(mn[sb32]);
+                        fill_row_chunks_2(&q_i8[sb32 * 32..sb32 * 32 + 32], j, sb32 * 2, b_tiles);
+                        w_scales16[sb32 * 2][j] = dl;
+                        w_scales16[sb32 * 2 + 1][j] = dl;
+                        w_mins16[sb32 * 2][j] = ml;
+                        w_mins16[sb32 * 2 + 1][j] = ml;
+                    }
+                }
+                QuantType::Q5_K => {
+                    has_any_min = true;
+                    let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
+                    let dmin = f16_to_f32_finite(u16::from_le_bytes([blk[2], blk[3]]));
+                    let (sc, mn) = crate::quant_q8::unpack_q4_q5_k_scales_mins(&blk[4..16]);
+                    let qh = &blk[16..48];
+                    let qs = &blk[48..176];
+                    for ch in 0..4 {
+                        let m0 = 1_u8 << (2 * ch);
+                        let m1 = 1_u8 << (2 * ch + 1);
+                        for l in 0..32 {
+                            let b = qs[ch * 32 + l];
+                            let h0 = if (qh[l] & m0) != 0 { 16_i8 } else { 0_i8 };
+                            let h1 = if (qh[l] & m1) != 0 { 16_i8 } else { 0_i8 };
+                            q_i8[ch * 64 + l] = i8::from_ne_bytes([b & 0x0f]) | h0;
+                            q_i8[ch * 64 + 32 + l] = i8::from_ne_bytes([b >> 4]) | h1;
+                        }
+                    }
+                    for sb32 in 0..8 {
+                        let dl = d * f32::from(sc[sb32]);
+                        let ml = dmin * f32::from(mn[sb32]);
+                        fill_row_chunks_2(&q_i8[sb32 * 32..sb32 * 32 + 32], j, sb32 * 2, b_tiles);
+                        w_scales16[sb32 * 2][j] = dl;
+                        w_scales16[sb32 * 2 + 1][j] = dl;
+                        w_mins16[sb32 * 2][j] = ml;
+                        w_mins16[sb32 * 2 + 1][j] = ml;
+                    }
+                }
+                QuantType::Q6_K => {
+                    let d = f16_to_f32_finite(u16::from_le_bytes([blk[208], blk[209]]));
+                    let ql = &blk[0..128];
+                    let qh = &blk[128..192];
+                    let sc = &blk[192..208];
+                    for h in 0..2 {
+                        let ql_h = &ql[h * 64..];
+                        let hi_h = &qh[h * 32..];
+                        for l in 0..32 {
+                            let is = h * 8 + l / 16;
+                            q_i8[h * 128 + l] =
+                                i8::from_ne_bytes([(ql_h[l] & 0x0f) | ((hi_h[l] & 3) << 4)]) - 32;
+                            q_i8[h * 128 + 32 + l] = i8::from_ne_bytes([
+                                (ql_h[32 + l] & 0x0f) | (((hi_h[l] >> 2) & 3) << 4)
+                            ]) - 32;
+                            q_i8[h * 128 + 64 + l] =
+                                i8::from_ne_bytes([(ql_h[l] >> 4) | (((hi_h[l] >> 4) & 3) << 4)])
+                                    - 32;
+                            q_i8[h * 128 + 96 + l] = i8::from_ne_bytes([
+                                (ql_h[32 + l] >> 4) | (((hi_h[l] >> 6) & 3) << 4)
+                            ]) - 32;
+                            let _ = is;
+                        }
+                    }
+                    for is in 0..16 {
+                        fill_row_chunk(&q_i8[is * 16..(is + 1) * 16], j, is, b_tiles);
+                        w_scales16[is][j] = d * f32::from(i8::from_ne_bytes([sc[is]]));
+                    }
+                }
+                QuantType::Q2_K => {
+                    has_any_min = true;
+                    let mut sc = [0.0_f32; 16];
+                    let mut mn = [0.0_f32; 16];
+                    unpack_q2_k_block_i8(
+                        blk.try_into().expect("Q2_K block len"),
+                        (&mut q_i8[..Q2_K_BLOCK_ELEMENTS]).try_into().unwrap(),
+                        &mut sc,
+                        &mut mn,
+                    );
+                    for is in 0..16 {
+                        fill_row_chunk(&q_i8[is * 16..(is + 1) * 16], j, is, b_tiles);
+                        w_scales16[is][j] = sc[is];
+                        w_mins16[is][j] = mn[is];
+                    }
+                }
+                QuantType::Q3_K => {
+                    let mut sc = [0.0_f32; 16];
+                    unpack_q3_k_block_i8(
+                        blk.try_into().expect("Q3_K block len"),
+                        (&mut q_i8[..Q3_K_BLOCK_ELEMENTS]).try_into().unwrap(),
+                        &mut sc,
+                    );
+                    for is in 0..16 {
+                        fill_row_chunk(&q_i8[is * 16..(is + 1) * 16], j, is, b_tiles);
+                        w_scales16[is][j] = sc[is];
+                    }
+                }
+                QuantType::TQ1_0 => {
+                    let d = crate::ime::unpack_tq1_0_block_i8(
+                        blk.try_into().expect("TQ1_0 block len"),
+                        &mut q_i8,
+                    );
+                    for is in 0..16 {
+                        fill_row_chunk(&q_i8[is * 16..(is + 1) * 16], j, is, b_tiles);
+                        w_scales16[is][j] = d;
+                    }
+                }
+                QuantType::TQ2_0 => {
+                    let d = crate::ime::unpack_tq2_0_block_i8(
+                        blk.try_into().expect("TQ2_0 block len"),
+                        &mut q_i8,
+                    );
+                    for is in 0..16 {
+                        fill_row_chunk(&q_i8[is * 16..(is + 1) * 16], j, is, b_tiles);
+                        w_scales16[is][j] = d;
+                    }
+                }
+                QuantType::IQ2_XXS => {
+                    let mut sc = [0_i32; 8];
+                    let d = unpack_iq2_xxs_block_i8(
+                        blk.try_into().expect("IQ2_XXS block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq32_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ3_XXS => {
+                    let mut sc = [0_i32; 8];
+                    let d = unpack_iq3_xxs_block_i8(
+                        blk.try_into().expect("IQ3_XXS block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq32_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ3_S => {
+                    let mut sc = [0_i32; 8];
+                    let d = unpack_iq3_s_block_i8(
+                        blk.try_into().expect("IQ3_S block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq32_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ4_XS => {
+                    let mut sc = [0_i32; 8];
+                    let d = unpack_iq4_xs_block_i8(
+                        blk.try_into().expect("IQ4_XS block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq32_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ2_XS => {
+                    let mut sc = [0_i32; 16];
+                    let d = unpack_iq2_xs_block_i8(
+                        blk.try_into().expect("IQ2_XS block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq16_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ2_S => {
+                    let mut sc = [0_i32; 16];
+                    let d = unpack_iq2_s_block_i8(
+                        blk.try_into().expect("IQ2_S block len"),
+                        &mut q_i8,
+                        &mut sc,
+                    );
+                    fill_iq16_tiles(&q_i8, &sc, d, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ1_S => {
+                    let mut sc = [0_i32; 8];
+                    let mut dsigns = [0_i32; 8];
+                    let d = unpack_iq1_s_block_i8(
+                        blk.try_into().expect("IQ1_S block len"),
+                        &mut q_i8,
+                        &mut sc,
+                        &mut dsigns,
+                    );
+                    // Scale by 0.125 and absorb exact +-1 delta into `8 * q + dsign` in [-9..=9] (fits i8!).
+                    for ib in 0..8 {
+                        let ds = i8::try_from(dsigns[ib]).unwrap_or(1);
+                        for l in 0..32 {
+                            q_i8[ib * 32 + l] = q_i8[ib * 32 + l] * 8 + ds;
+                        }
+                    }
+                    fill_iq32_tiles(&q_i8, &sc, d * 0.125, j, b_tiles, w_scales16);
+                }
+                QuantType::IQ1_M => {
+                    let mut sc = [0_i32; 16];
+                    let mut dsigns = [0_i32; 32];
+                    let d = unpack_iq1_m_block_i8(
+                        blk.try_into().expect("IQ1_M block len"),
+                        &mut q_i8,
+                        &mut sc,
+                        &mut dsigns,
+                    );
+                    for g in 0..32 {
+                        let ds = i8::try_from(dsigns[g]).unwrap_or(1);
+                        for l in 0..8 {
+                            q_i8[g * 8 + l] = q_i8[g * 8 + l] * 8 + ds;
+                        }
+                    }
+                    fill_iq16_tiles(&q_i8, &sc, d * 0.125, j, b_tiles, w_scales16);
+                }
+                QuantType::F32
+                | QuantType::F16
+                | QuantType::BF16
+                | QuantType::Q8_1
+                | QuantType::MXFP4 => unreachable!("non-integer quant handled earlier"),
+            }
+        }
+    }
+    has_any_min
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[inline]
+fn fill_row_chunk(src16: &[i8], j: usize, chunk_idx: usize, b_tiles: &mut [Aligned128]) {
+    let dst = Aligned128::slice_as_i8_mut(core::slice::from_mut(&mut b_tiles[chunk_idx]));
+    dst[j * TILE_K..(j + 1) * TILE_K].copy_from_slice(&src16[..TILE_K]);
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[inline]
+fn fill_row_chunks_2(src32: &[i8], j: usize, chunk_base: usize, b_tiles: &mut [Aligned128]) {
+    fill_row_chunk(&src32[..16], j, chunk_base, b_tiles);
+    fill_row_chunk(&src32[16..32], j, chunk_base + 1, b_tiles);
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "IQ integer scale fits exact f32"
+)]
+fn fill_iq32_tiles(
+    q: &[i8; 256],
+    sc: &[i32; 8],
+    d: f32,
+    j: usize,
+    b_tiles: &mut [Aligned128; IME_CHUNKS_PER_SUPER],
+    w_scales16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
+) {
+    for ib in 0..8 {
+        let dl = d * (sc[ib] as f32);
+        fill_row_chunks_2(&q[ib * 32..ib * 32 + 32], j, ib * 2, b_tiles);
+        w_scales16[ib * 2][j] = dl;
+        w_scales16[ib * 2 + 1][j] = dl;
+    }
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[inline]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "IQ integer scale fits exact f32"
+)]
+fn fill_iq16_tiles(
+    q: &[i8; 256],
+    sc: &[i32; 16],
+    d: f32,
+    j: usize,
+    b_tiles: &mut [Aligned128; IME_CHUNKS_PER_SUPER],
+    w_scales16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
+) {
+    for is in 0..16 {
+        let dl = d * (sc[is] as f32);
+        fill_row_chunk(&q[is * 16..(is + 1) * 16], j, is, b_tiles);
+        w_scales16[is][j] = dl;
+    }
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "executes 8x16 IME tiles across one N-chunk with portable host/target parity"
+)]
+pub(crate) fn execute_ime_gemm_chunk(
+    quant: QuantType,
+    raw_bytes: &[u8],
+    row_stride_bytes: usize,
+    i2_s_scale: f32,
+    n_start: usize,
+    chunk_n: usize,
+    act_ime: &QuantizedActQ8,
+    dst: &mut [f32],
+) {
+    let m = act_ime.m();
+    let k = act_ime.k();
+    let k_chunks_total = act_ime.k_chunks();
+    let k_blocks32 = k / 32;
+    let m_tiles = act_ime.m_tiles();
+    let a_tiles = act_ime.tiles();
+    let x_scales = act_ime.x_scales();
+    let x_sums_16 = act_ime.x_sums_16();
+
+    let mut b_tiles = [Aligned128::zeroed(); IME_CHUNKS_PER_SUPER];
+    let mut w_scales16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
+    let mut w_mins16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
+    let mut c_i32 = [0_i32; TILE_C];
+    let mut local_acc = vec![0.0_f32; m * TILE_N];
+
+    let mut row_off = 0_usize;
+    while row_off < chunk_n {
+        let r_rem = (chunk_n - row_off).min(TILE_N);
+        local_acc.fill(0.0);
+
+        let mut col = 0_usize;
+        while col < k {
+            let c_elems = (k - col).min(IME_TILE_SUPER_ELEMS);
+            let c_chunks = c_elems / TILE_K;
+            let has_min = unpack_super_block_to_ime_tiles(
+                quant,
+                raw_bytes,
+                row_stride_bytes,
+                i2_s_scale,
+                n_start + row_off,
+                r_rem,
+                col,
+                c_elems,
+                &mut b_tiles,
+                &mut w_scales16,
+                &mut w_mins16,
+            );
+            let chunk_start = col / TILE_K;
+
+            for mt in 0..m_tiles {
+                let active_m = (m - mt * TILE_M).min(TILE_M);
+                for ci in 0..c_chunks {
+                    let g_chunk = chunk_start + ci;
+                    let a_ptr = a_tiles[mt * k_chunks_total + g_chunk]
+                        .as_bytes()
+                        .as_ptr()
+                        .cast::<i8>();
+                    let b_ptr = b_tiles[ci].as_bytes().as_ptr().cast::<i8>();
+
+                    #[cfg(all(target_arch = "riscv64", not(miri)))]
+                    // SAFETY: `a_ptr` & `b_ptr` point to 128B (`8x16`) tiles, and caller verified `has_ime()`.
+                    unsafe {
+                        crate::ime::tile_dot_ime(a_ptr, b_ptr, 1, c_i32.as_mut_ptr());
+                    }
+                    #[cfg(any(not(target_arch = "riscv64"), miri))]
+                    {
+                        let a_sl = Aligned128::slice_as_i8(core::slice::from_ref(
+                            &a_tiles[mt * k_chunks_total + g_chunk],
+                        ));
+                        let b_sl = Aligned128::slice_as_i8(core::slice::from_ref(&b_tiles[ci]));
+                        let _ = (a_ptr, b_ptr);
+                        crate::ime::tile_dot_scalar_rows(a_sl, b_sl, 1, active_m, &mut c_i32);
+                    }
+
+                    let b32 = g_chunk / 2;
+                    let sc_base = (mt * k_blocks32 + b32) * TILE_M;
+                    let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
+                    for i in 0..active_m {
+                        let a_sc = x_scales[sc_base + i];
+                        let a_sum16 = if has_min {
+                            x_sums_16[sum16_base + i]
+                        } else {
+                            0.0
+                        };
+                        let out_row = &mut local_acc[(mt * TILE_M + i) * TILE_N..];
+                        for j in 0..r_rem {
+                            #[expect(
+                                clippy::cast_precision_loss,
+                                reason = "16-element i8 dot product fits exact f32"
+                            )]
+                            let dot_f = c_i32[i * TILE_N + j] as f32;
+                            out_row[j] += (a_sc * w_scales16[ci][j]) * dot_f
+                                - if has_min {
+                                    w_mins16[ci][j] * a_sum16
+                                } else {
+                                    0.0
+                                };
+                        }
+                    }
+                }
+            }
+            col += c_elems;
+        }
+
+        for tok in 0..m {
+            let src_r = &local_acc[tok * TILE_N..tok * TILE_N + r_rem];
+            let dst_off = tok * chunk_n + row_off;
+            dst[dst_off..dst_off + r_rem].copy_from_slice(src_r);
+        }
+        row_off += r_rem;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QuantType;
+    use crate::quant::matmul_quant_parallel;
+
+    #[test]
+    fn test_ime_tiling_matches_reference_across_quant_formats_and_batches() {
+        let m = 5_usize;
+        let n = if cfg!(miri) { 4_usize } else { 10_usize };
+        let k = 256_usize;
+        let inputs: Vec<f32> = (0..m * k)
+            .map(|i| (f32::from(u8::try_from((i * 17) % 31).unwrap_or(0)) - 15.0) * 0.0625)
+            .collect();
+
+        let quant_cases: &[(QuantType, u8)] = if cfg!(miri) {
+            &[
+                (QuantType::Q4_K_M, 9_u8),
+                (QuantType::IQ2_XXS, 12_u8),
+                (QuantType::IQ1_S, 14_u8),
+            ]
+        } else {
+            &[
+                (QuantType::Q4_0, 1_u8),
+                (QuantType::Q4_1, 2_u8),
+                (QuantType::Q5_0, 3_u8),
+                (QuantType::Q5_1, 4_u8),
+                (QuantType::Q8_0, 5_u8),
+                (QuantType::IQ4_NL, 6_u8),
+                (QuantType::Q2_K, 7_u8),
+                (QuantType::Q3_K, 8_u8),
+                (QuantType::Q4_K_M, 9_u8),
+                (QuantType::Q5_K, 10_u8),
+                (QuantType::Q6_K, 11_u8),
+                (QuantType::IQ2_XXS, 12_u8),
+                (QuantType::IQ3_S, 13_u8),
+                (QuantType::IQ1_S, 14_u8),
+                (QuantType::IQ1_M, 15_u8),
+                (QuantType::IQ4_XS, 16_u8),
+            ]
+        };
+
+        let mut act_cache = PreQuantizedInput::new();
+        act_cache.begin_batch(m, k);
+        let first_len = act_cache
+            .prepare_act_ime(&inputs, m, k)
+            .unwrap()
+            .x_sums_16()
+            .len();
+        let act = act_cache.prepare_act_ime(&inputs, m, k).unwrap();
+        assert_eq!(first_len, act.x_sums_16().len());
+
+        for &(quant, seed) in quant_cases {
+            let b_bytes = quant.block_bytes();
+            let b_elems = quant.block_elements();
+            let row_b = (k / b_elems) * b_bytes;
+            let mut raw = vec![0x2B_u8; n * row_b];
+            for r in 0..n {
+                for b in 0..(k / b_elems) {
+                    let off = r * row_b + b * b_bytes;
+                    let d16 = 0x3C00_u16.to_le_bytes();
+                    match quant {
+                        QuantType::Q2_K => {
+                            raw[off + 80..off + 82].copy_from_slice(&d16);
+                            raw[off + 82..off + 84].copy_from_slice(&0x3400_u16.to_le_bytes());
+                        }
+                        QuantType::Q3_K => {
+                            raw[off + 108..off + 110].copy_from_slice(&d16);
+                        }
+                        QuantType::Q6_K => {
+                            raw[off + 208..off + 210].copy_from_slice(&d16);
+                        }
+                        QuantType::IQ1_M => {
+                            raw[off + 48 + 1] = 0x05 + (seed & 7);
+                            raw[off + 48 + 3] = 0x05;
+                            raw[off + 48 + 5] = 0xc5;
+                            raw[off + 48 + 7] = 0x35;
+                        }
+                        QuantType::Q4_1 | QuantType::Q5_1 | QuantType::Q4_K_M | QuantType::Q5_K => {
+                            raw[off..off + 2].copy_from_slice(&d16);
+                            raw[off + 2..off + 4].copy_from_slice(&0xB400_u16.to_le_bytes());
+                        }
+                        _ => {
+                            raw[off..off + 2].copy_from_slice(&d16);
+                        }
+                    }
+                }
+            }
+
+            let shape_nk = [n, k];
+            let tv = TensorView::from_bytes("w_test", quant, &shape_nk, 0, &raw).unwrap();
+            let mut out_ime = vec![0.0_f32; m * n];
+            execute_ime_gemm_chunk(quant, &raw, row_b, 1.0, 0, n, act, &mut out_ime);
+
+            let mut out_q8 = vec![0.0_f32; m * n];
+            matmul_quant_parallel(&mut out_q8, &tv, &inputs, m).unwrap();
+
+            for idx in 0..out_q8.len() {
+                let diff = (out_ime[idx] - out_q8[idx]).abs();
+                let tol = out_q8[idx].abs().max(1.0) * 0.04;
+                assert!(
+                    diff <= tol,
+                    "{quant:?} idx {idx}: ime={} vs q8={} (diff={diff})",
+                    out_ime[idx],
+                    out_q8[idx]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_prequantized_input_shared_cache_decode_and_prefill() {
+        let m_prefill = 3_usize;
+        let n = 8_usize;
+        let k = 256_usize;
+        let x: Vec<f32> = (0..m_prefill * k)
+            .map(|i| (f32::from(u8::try_from(i % 23).unwrap_or(0)) - 11.0) * 0.05)
+            .collect();
+        let raw_q4k = vec![0x33_u8; n * crate::Q4_K_M_BLOCK_BYTES];
+        let shape_nk = [n, k];
+        let tv = TensorView::from_bytes("q4k", QuantType::Q4_K_M, &shape_nk, 0, &raw_q4k).unwrap();
+        let mut cache = PreQuantizedInput::new();
+        cache.begin_batch(m_prefill, k);
+        let mut out_a = vec![0.0_f32; m_prefill * n];
+        let mut out_b = vec![0.0_f32; m_prefill * n];
+        matmul_prequant_q8_parallel(&mut out_a, &tv, &x, &mut cache, m_prefill).unwrap();
+        matmul_prequant_q8_parallel(&mut out_b, &tv, &x, &mut cache, m_prefill).unwrap();
+        assert_eq!(out_a, out_b);
+
+        // Reuse same cache for M=1 without allocating
+        cache.begin_batch(1, k);
+        let mut d_a = vec![0.0_f32; n];
+        let mut d_b = vec![0.0_f32; n];
+        matmul_prequant_q8_parallel(&mut d_a, &tv, &x[..k], &mut cache, 1).unwrap();
+        matmul_quant_parallel(&mut d_b, &tv, &x[..k], 1).unwrap();
+        assert_eq!(d_a, d_b);
+    }
+}

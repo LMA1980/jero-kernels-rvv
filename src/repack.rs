@@ -698,6 +698,13 @@ impl QuantizedActQ8 {
         &self.x_sums
     }
 
+    /// Exact `f32` per-`16`-element chunk sums in `[m_tile][k_chunk][8]` layout.
+    #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+    #[must_use]
+    pub(crate) fn x_sums_16(&self) -> &[f32] {
+        &self.x_sums_16
+    }
+
     /// Per-`256`-element super-block activation scales (`[m][k.div_ceil(256)]`).
     #[must_use]
     pub fn super_scales(&self) -> &[f32] {
@@ -1327,7 +1334,15 @@ impl BlockScaledTileLayout {
             | QuantType::F16
             | QuantType::BF16
             | QuantType::Q8_1
-            | QuantType::MXFP4 => {
+            | QuantType::MXFP4
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => {
                 return Err(K3Error::unsupported_tensor_quant(
                     "block_scaled_layout",
                     weights.name(),
@@ -2095,7 +2110,15 @@ fn repack_block_scaled_range_into_i8(
                 | QuantType::F16
                 | QuantType::BF16
                 | QuantType::Q8_1
-                | QuantType::MXFP4 => {
+                | QuantType::MXFP4
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ1_S
+                | QuantType::IQ1_M
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS => {
                     unreachable!()
                 }
             }
@@ -2339,7 +2362,16 @@ impl RepackedWeight {
             | QuantType::TQ1_0
             | QuantType::TQ2_0
             | QuantType::I2_S => Ok(repack_block_scaled_i8(raw, quant, rows, cols, row_bytes)),
-            QuantType::Q8_1 | QuantType::MXFP4 => Err(K3Error::unsupported_tensor_quant(
+            QuantType::Q8_1
+            | QuantType::MXFP4
+            | QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS => Err(K3Error::unsupported_tensor_quant(
                 "repack",
                 weights.name(),
                 quant,

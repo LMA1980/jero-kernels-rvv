@@ -15,11 +15,15 @@ use crate::ime::{
     TQ1_0_BLOCK_BYTES, TQ1_0_BLOCK_ELEMENTS, TQ2_0_BLOCK_BYTES, TQ2_0_BLOCK_ELEMENTS, dot_i8_vector,
 };
 use crate::quant::{
-    I2_S_BLOCK_BYTES, I2_S_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES, Q4_0_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES,
-    Q5_0_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES, Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES,
-    Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES, Q8_0_BLOCK_ELEMENTS, read_i2_s_trailer_scale,
-    unpack_i2_s_block_i8, validate_q5_k_dimensions, validate_q6_k_dimensions,
-    validate_q8_0_dimensions, validate_quant_matvec_dimensions,
+    I2_S_BLOCK_BYTES, I2_S_BLOCK_ELEMENTS, IQ4_NL_BLOCK_BYTES, IQ4_NL_BLOCK_ELEMENTS,
+    Q2_K_BLOCK_BYTES, Q2_K_BLOCK_ELEMENTS, Q3_K_BLOCK_BYTES, Q3_K_BLOCK_ELEMENTS, Q4_0_BLOCK_BYTES,
+    Q4_0_BLOCK_ELEMENTS, Q4_1_BLOCK_BYTES, Q4_1_BLOCK_ELEMENTS, Q5_0_BLOCK_BYTES,
+    Q5_0_BLOCK_ELEMENTS, Q5_1_BLOCK_BYTES, Q5_1_BLOCK_ELEMENTS, Q5_K_BLOCK_BYTES,
+    Q5_K_BLOCK_ELEMENTS, Q6_K_BLOCK_BYTES, Q6_K_BLOCK_ELEMENTS, Q8_0_BLOCK_BYTES,
+    Q8_0_BLOCK_ELEMENTS, read_i2_s_trailer_scale, unpack_i2_s_block_i8, unpack_iq4_nl_block_i8,
+    unpack_q2_k_block_i8, unpack_q3_k_block_i8, unpack_q4_1_block_i8, unpack_q5_1_block_i8,
+    validate_q5_k_dimensions, validate_q6_k_dimensions, validate_q8_0_dimensions,
+    validate_quant_matvec_dimensions,
 };
 use crate::{Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, validate_q4_k_m_dimensions};
 
@@ -1282,39 +1286,33 @@ fn dot_q5_0_q8_0_block_4x_rvv(
 #[inline]
 fn dot_q8_0_q8_0_block_i32_rvv(weight_qs: *const u8, act_qs: *const i8) -> i32 {
     let out: i32;
-    // SAFETY: `weight_qs` and `act_qs` hold 32 readable `i8` bytes; each 16-element half reduces
-    // immediately via `vwredsum.vs` to `i32` so `128*128 + 128*128 = 32768` never overflows `i16`.
+    // SAFETY: `weight_qs` and `act_qs` hold 32 readable `i8` bytes; `vl = 32` at `e8,m2` ->
+    // `e16,m4` fits all `VLEN >= 128` CPUs and multiplies all 32 elements in one `vwmul.vv`
+    // (`max |w*x| = 128*127 = 16256 <= i16::MAX`) before widening `vwredsum.vs` to `i32`.
     unsafe {
         core::arch::asm!(
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.v.i v1, 0",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {px}, 16",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vle8.v v16, ({px})",
-            "vle8.v v17, (t0)",
-            "vle8.v v5, ({pw})",
-            "addi t0, {pw}, 16",
-            "vle8.v v6, (t0)",
-            "vwmul.vv v18, v5, v16",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v1, v18, v1",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vwmul.vv v18, v6, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v1, v18, v1",
+            "vle8.v v4, ({pw})",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vwredsum.vs v1, v20, v1",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.x.s {out}, v1",
             pw = in(reg) weight_qs,
             px = in(reg) act_qs,
             out = out(reg) out,
-            out("t0") _,
             out("v1") _,
+            out("v4") _,
             out("v5") _,
-            out("v6") _,
             out("v16") _,
             out("v17") _,
-            out("v18") _,
-            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
             options(nostack, readonly),
         );
     }
@@ -1331,71 +1329,45 @@ fn dot_q8_0_q8_0_block_4x_rvv(
     px_qs: *const i8,
 ) -> [i32; 4] {
     let (o0, o1, o2, o3): (i32, i32, i32, i32);
-    // SAFETY: Each `pw*` and `px_qs` hold 32 readable `i8` bytes; each 16-element half reduces
-    // immediately to `i32` (`vwredsum.vs`) preventing `i16` overflow across all 4 weight rows.
+    // SAFETY: Each `pw*` and `px_qs` hold 32 readable `i8` bytes; `vl = 32` at `e8,m2` keeps all
+    // 32 activation `i8`s in `v16..v17` while accumulating all 4 weight rows in `v0..v3`.
     unsafe {
         core::arch::asm!(
             "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "vmv.v.i v1, 0",
             "vmv.v.i v2, 0",
             "vmv.v.i v3, 0",
-            "vmv.v.i v4, 0",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {px}, 16",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vle8.v v16, ({px})",
-            "vle8.v v17, (t0)",
             // Row 0
-            "vle8.v v5, ({pw0})",
-            "addi t0, {pw0}, 16",
-            "vle8.v v6, (t0)",
-            "vwmul.vv v18, v5, v16",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v1, v18, v1",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vwmul.vv v18, v6, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v1, v18, v1",
+            "vle8.v v4, ({pw0})",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vwredsum.vs v0, v20, v0",
             // Row 1
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({pw1})",
-            "addi t0, {pw1}, 16",
-            "vle8.v v6, (t0)",
-            "vwmul.vv v18, v5, v16",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v2, v18, v2",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vwmul.vv v18, v6, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v2, v18, v2",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v4, ({pw1})",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vwredsum.vs v1, v20, v1",
             // Row 2
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({pw2})",
-            "addi t0, {pw2}, 16",
-            "vle8.v v6, (t0)",
-            "vwmul.vv v18, v5, v16",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v3, v18, v3",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vwmul.vv v18, v6, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v3, v18, v3",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v4, ({pw2})",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vwredsum.vs v2, v20, v2",
             // Row 3
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({pw3})",
-            "addi t0, {pw3}, 16",
-            "vle8.v v6, (t0)",
-            "vwmul.vv v18, v5, v16",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v4, v18, v4",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vwmul.vv v18, v6, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
-            "vwredsum.vs v4, v18, v4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v4, ({pw3})",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
+            "vwredsum.vs v3, v20, v3",
             "vsetivli zero, 1, e32, m1, ta, ma",
-            "vmv.x.s {o0}, v1",
-            "vmv.x.s {o1}, v2",
-            "vmv.x.s {o2}, v3",
-            "vmv.x.s {o3}, v4",
+            "vmv.x.s {o0}, v0",
+            "vmv.x.s {o1}, v1",
+            "vmv.x.s {o2}, v2",
+            "vmv.x.s {o3}, v3",
             pw0 = in(reg) pw0,
             pw1 = in(reg) pw1,
             pw2 = in(reg) pw2,
@@ -1405,17 +1377,18 @@ fn dot_q8_0_q8_0_block_4x_rvv(
             o1 = lateout(reg) o1,
             o2 = lateout(reg) o2,
             o3 = lateout(reg) o3,
-            out("t0") _,
+            out("v0") _,
             out("v1") _,
             out("v2") _,
             out("v3") _,
             out("v4") _,
             out("v5") _,
-            out("v6") _,
             out("v16") _,
             out("v17") _,
-            out("v18") _,
-            out("v19") _,
+            out("v20") _,
+            out("v21") _,
+            out("v22") _,
+            out("v23") _,
             options(nostack, readonly),
         );
     }
@@ -1423,7 +1396,7 @@ fn dot_q8_0_q8_0_block_4x_rvv(
 }
 
 #[inline]
-fn dot_q4_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+pub(crate) fn dot_q4_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         let mut acc = 0.0_f32;
@@ -1447,7 +1420,7 @@ fn dot_q4_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
 }
 
 #[inline]
-fn dot_q4_0_q8_0_4row(
+pub(crate) fn dot_q4_0_q8_0_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -1496,7 +1469,7 @@ fn dot_q4_0_q8_0_4row(
 }
 
 #[inline]
-fn dot_q5_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+pub(crate) fn dot_q5_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         let mut acc = 0.0_f32;
@@ -1520,7 +1493,7 @@ fn dot_q5_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
 }
 
 #[inline]
-fn dot_q5_0_q8_0_4row(
+pub(crate) fn dot_q5_0_q8_0_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -1569,7 +1542,7 @@ fn dot_q5_0_q8_0_4row(
 }
 
 #[inline]
-fn dot_q8_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+pub(crate) fn dot_q8_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         let mut acc = 0.0_f32;
@@ -1593,7 +1566,7 @@ fn dot_q8_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
 }
 
 #[inline]
-fn dot_q8_0_q8_0_4row(
+pub(crate) fn dot_q8_0_q8_0_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -1800,7 +1773,7 @@ fn run_4row_chunked_gemv<X, F4, F1>(
     );
 }
 
-fn run_4row_parallel_gemv<X, F4, F1>(
+pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     output: &mut [f32],
     raw_bytes: &[u8],
     rows: usize,
@@ -1878,7 +1851,7 @@ fn dot_i2_s_q8_0_block(w_blk: &[u8], x_blks: &[BlockQ8_0]) -> f32 {
 }
 
 #[inline]
-fn dot_i2_s_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+pub(crate) fn dot_i2_s_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
     w_blocks
         .chunks_exact(I2_S_BLOCK_BYTES)
         .zip(x_blocks.chunks_exact(4))
@@ -1887,7 +1860,7 @@ fn dot_i2_s_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
 }
 
 #[inline]
-fn dot_i2_s_q8_0_4row(
+pub(crate) fn dot_i2_s_q8_0_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -2359,36 +2332,27 @@ fn dot_tq2_0_q8_k_block_scalar(w_blk: &[u8; TQ2_0_BLOCK_BYTES], x_blk: &BlockQ8K
 #[inline]
 fn dot_q4_k_chunk64_1x_rvv(pqs: *const u8, px: *const i8) -> (i32, i32) {
     let (s_lo, s_hi): (i32, i32);
-    // SAFETY: `pqs` holds 32 packed nibble bytes and `px` holds 64 `i8` bytes; `vl = 16` at
-    // `e8,m1` -> `e16,m2` -> `e32,m1`, `max sum in i16 <= 3810 << 32767`.
+    // SAFETY: `pqs` holds 32 packed nibble bytes and `px` holds 64 `i8` bytes; `vl = 32` at
+    // `e8,m2` -> `e16,m4` -> `e32,m1` fits all `VLEN >= 128` CPUs and processes 32 elements per
+    // `vwmul.vv` (`max |15*127| = 1905 << i16::MAX`).
     unsafe {
         core::arch::asm!(
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.v.i v8, 0",
             "vmv.v.i v9, 0",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {px}, 16",
-            "addi t1, {px}, 32",
-            "addi t2, {px}, 48",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "addi t0, {px}, 32",
             "vle8.v v16, ({px})",
-            "vle8.v v17, (t0)",
-            "vle8.v v18, (t1)",
-            "vle8.v v19, (t2)",
-            "vle8.v v1, ({pqs})",
-            "addi t0, {pqs}, 16",
-            "vle8.v v2, (t0)",
-            "vand.vi v3, v1, 15",
+            "vle8.v v18, (t0)",
+            "vle8.v v2, ({pqs})",
             "vand.vi v4, v2, 15",
-            "vwmul.vv v20, v3, v16",
-            "vwmacc.vv v20, v4, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v8, v20, v8",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vsrl.vi v3, v1, 4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vsrl.vi v4, v2, 4",
-            "vwmul.vv v20, v3, v18",
-            "vwmacc.vv v20, v4, v19",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v18",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v9, v20, v9",
             "vsetivli zero, 1, e32, m1, ta, ma",
             "vmv.x.s {slo}, v8",
@@ -2398,12 +2362,10 @@ fn dot_q4_k_chunk64_1x_rvv(pqs: *const u8, px: *const i8) -> (i32, i32) {
             slo = lateout(reg) s_lo,
             shi = lateout(reg) s_hi,
             out("t0") _,
-            out("t1") _,
-            out("t2") _,
-            out("v1") _,
             out("v2") _,
             out("v3") _,
             out("v4") _,
+            out("v5") _,
             out("v8") _,
             out("v9") _,
             out("v16") _,
@@ -2412,6 +2374,8 @@ fn dot_q4_k_chunk64_1x_rvv(pqs: *const u8, px: *const i8) -> (i32, i32) {
             out("v19") _,
             out("v20") _,
             out("v21") _,
+            out("v22") _,
+            out("v23") _,
             options(nostack, readonly),
         );
     }
@@ -2422,7 +2386,7 @@ fn dot_q4_k_chunk64_1x_rvv(pqs: *const u8, px: *const i8) -> (i32, i32) {
 #[inline]
 #[allow(
     clippy::too_many_lines,
-    reason = "4-row Q4_K RVV assembly keeps 64B activations pinned in v16..v19"
+    reason = "4-row Q4_K vl=32 RVV assembly keeps 64B activations pinned in v16..v19"
 )]
 fn dot_q4_k_chunk64_4x_rvv(
     pqs0: *const u8,
@@ -2433,7 +2397,8 @@ fn dot_q4_k_chunk64_4x_rvv(
     out_sums: &mut [i32; 8],
 ) {
     // SAFETY: `pqs0..3` hold 32 bytes each, `px` holds 64 `i8` bytes, and `out_sums` holds
-    // 8 writable `i32` slots (`lo0..3`, `hi0..3`). `v16..v19` remain resident across all 4 rows.
+    // 8 writable `i32` slots (`lo0..3`, `hi0..3`). `v16..v19` remain resident across all 4 rows
+    // at `vl = 32` (`e8, m2` -> `e16, m4` legal on all `VLEN >= 128`).
     unsafe {
         core::arch::asm!(
             "vsetivli zero, 1, e32, m1, ta, ma",
@@ -2445,84 +2410,56 @@ fn dot_q4_k_chunk64_4x_rvv(
             "vmv.v.i v13, 0",
             "vmv.v.i v14, 0",
             "vmv.v.i v15, 0",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {px}, 16",
-            "addi t1, {px}, 32",
-            "addi t2, {px}, 48",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "addi t0, {px}, 32",
             "vle8.v v16, ({px})",
-            "vle8.v v17, (t0)",
-            "vle8.v v18, (t1)",
-            "vle8.v v19, (t2)",
+            "vle8.v v18, (t0)",
             // Row 0 -> v8 (lo), v12 (hi)
-            "vle8.v v1, ({q0})",
-            "addi t0, {q0}, 16",
-            "vle8.v v2, (t0)",
-            "vand.vi v3, v1, 15",
+            "vle8.v v2, ({q0})",
             "vand.vi v4, v2, 15",
-            "vwmul.vv v20, v3, v16",
-            "vwmacc.vv v20, v4, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v8, v20, v8",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vsrl.vi v3, v1, 4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vsrl.vi v4, v2, 4",
-            "vwmul.vv v20, v3, v18",
-            "vwmacc.vv v20, v4, v19",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v18",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v12, v20, v12",
             // Row 1 -> v9 (lo), v13 (hi)
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v1, ({q1})",
-            "addi t0, {q1}, 16",
-            "vle8.v v2, (t0)",
-            "vand.vi v3, v1, 15",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v2, ({q1})",
             "vand.vi v4, v2, 15",
-            "vwmul.vv v20, v3, v16",
-            "vwmacc.vv v20, v4, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v9, v20, v9",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vsrl.vi v3, v1, 4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vsrl.vi v4, v2, 4",
-            "vwmul.vv v20, v3, v18",
-            "vwmacc.vv v20, v4, v19",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v18",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v13, v20, v13",
             // Row 2 -> v10 (lo), v14 (hi)
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v1, ({q2})",
-            "addi t0, {q2}, 16",
-            "vle8.v v2, (t0)",
-            "vand.vi v3, v1, 15",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v2, ({q2})",
             "vand.vi v4, v2, 15",
-            "vwmul.vv v20, v3, v16",
-            "vwmacc.vv v20, v4, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v10, v20, v10",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vsrl.vi v3, v1, 4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vsrl.vi v4, v2, 4",
-            "vwmul.vv v20, v3, v18",
-            "vwmacc.vv v20, v4, v19",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v18",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v14, v20, v14",
             // Row 3 -> v11 (lo), v15 (hi)
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v1, ({q3})",
-            "addi t0, {q3}, 16",
-            "vle8.v v2, (t0)",
-            "vand.vi v3, v1, 15",
+            "vsetivli zero, 32, e8, m2, ta, ma",
+            "vle8.v v2, ({q3})",
             "vand.vi v4, v2, 15",
-            "vwmul.vv v20, v3, v16",
-            "vwmacc.vv v20, v4, v17",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v16",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v11, v20, v11",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vsrl.vi v3, v1, 4",
+            "vsetivli zero, 32, e8, m2, ta, ma",
             "vsrl.vi v4, v2, 4",
-            "vwmul.vv v20, v3, v18",
-            "vwmacc.vv v20, v4, v19",
-            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwmul.vv v20, v4, v18",
+            "vsetivli zero, 32, e16, m4, ta, ma",
             "vwredsum.vs v15, v20, v15",
             // Store 8 scalar sums cleanly
             "vsetivli zero, 1, e32, m1, ta, ma",
@@ -2541,12 +2478,10 @@ fn dot_q4_k_chunk64_4x_rvv(
             px = in(reg) px,
             po = in(reg) out_sums.as_mut_ptr(),
             out("t0") _,
-            out("t1") _,
-            out("t2") _,
-            out("v1") _,
             out("v2") _,
             out("v3") _,
             out("v4") _,
+            out("v5") _,
             out("v8") _,
             out("v9") _,
             out("v10") _,
@@ -2561,6 +2496,8 @@ fn dot_q4_k_chunk64_4x_rvv(
             out("v19") _,
             out("v20") _,
             out("v21") _,
+            out("v22") _,
+            out("v23") _,
             options(nostack),
         );
     }
@@ -3239,7 +3176,7 @@ fn dot_q4_k_q8_k_4row(
 }
 
 #[inline]
-fn dot_q5_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+pub(crate) fn dot_q5_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         dot_q5_k_q8_k_row(w_blocks, x_blocks)
@@ -3255,7 +3192,7 @@ fn dot_q5_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 }
 
 #[inline]
-fn dot_q5_k_q8_k_4row_dispatch(
+pub(crate) fn dot_q5_k_q8_k_4row_dispatch(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -3281,7 +3218,7 @@ fn dot_q5_k_q8_k_4row_dispatch(
 }
 
 #[inline]
-fn dot_q6_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+pub(crate) fn dot_q6_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         dot_q6_k_q8_k_row(w_blocks, x_blocks)
@@ -3297,7 +3234,7 @@ fn dot_q6_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 }
 
 #[inline]
-fn dot_q6_k_q8_k_4row_dispatch(
+pub(crate) fn dot_q6_k_q8_k_4row_dispatch(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -3323,7 +3260,7 @@ fn dot_q6_k_q8_k_4row_dispatch(
 }
 
 #[inline]
-fn dot_tq1_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+pub(crate) fn dot_tq1_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     w_blocks
         .chunks_exact(TQ1_0_BLOCK_BYTES)
         .zip(x_blocks.iter())
@@ -3332,7 +3269,7 @@ fn dot_tq1_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 }
 
 #[inline]
-fn dot_tq1_0_q8_k_4row(
+pub(crate) fn dot_tq1_0_q8_k_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -3366,7 +3303,7 @@ fn dot_tq2_0_q8_k_block(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
 }
 
 #[inline]
-fn dot_tq2_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+pub(crate) fn dot_tq2_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     w_blocks
         .chunks_exact(TQ2_0_BLOCK_BYTES)
         .zip(x_blocks.iter())
@@ -3375,7 +3312,7 @@ fn dot_tq2_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 }
 
 #[inline]
-fn dot_tq2_0_q8_k_4row(
+pub(crate) fn dot_tq2_0_q8_k_4row(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -3502,7 +3439,7 @@ pub fn gemv_q4_k_q8_k(
 }
 
 #[inline]
-fn dot_q4_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+pub(crate) fn dot_q4_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         dot_q4_k_q8_k_row_rvv(w_blocks, x_blocks)
@@ -3514,7 +3451,7 @@ fn dot_q4_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 }
 
 #[inline]
-fn dot_q4_k_q8_k_4row_dispatch(
+pub(crate) fn dot_q4_k_q8_k_4row_dispatch(
     r0: &[u8],
     r1: &[u8],
     r2: &[u8],
@@ -3757,6 +3694,418 @@ pub fn matvec_prequant_tq2_0(
     input: &QuantizedInputQ8K,
 ) -> Result<(), K3Error> {
     gemv_tq2_0_q8_k(output, weights, input.blocks())
+}
+
+#[inline]
+fn dot16_i8(a: &[i8], b: &[i8]) -> i32 {
+    let mut s = 0_i32;
+    for j in 0..16 {
+        s += i32::from(a[j]) * i32::from(b[j]);
+    }
+    s
+}
+
+#[inline]
+fn dot32_i8(a: &[i8], b: &[i8]) -> i32 {
+    let mut s = 0_i32;
+    for j in 0..32 {
+        s += i32::from(a[j]) * i32::from(b[j]);
+    }
+    s
+}
+
+#[inline]
+fn sum32_i8(a: &[i8]) -> i32 {
+    let mut s = 0_i32;
+    for &v in a.iter().take(32) {
+        s += i32::from(v);
+    }
+    s
+}
+
+#[inline]
+pub(crate) fn dot_q2_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut q = [0_i8; Q2_K_BLOCK_ELEMENTS];
+    let mut scales = [0.0_f32; 16];
+    let mut mins = [0.0_f32; 16];
+    for (wb, xb) in w_blocks.chunks_exact(Q2_K_BLOCK_BYTES).zip(x_blocks.iter()) {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let Ok(blk) = <&[u8; Q2_K_BLOCK_BYTES]>::try_from(wb) else {
+            break;
+        };
+        unpack_q2_k_block_i8(blk, &mut q, &mut scales, &mut mins);
+        let mut block_sum = 0.0_f32;
+        for sb in 0..16 {
+            let dot_sb = dot16_i8(&q[sb * 16..], &xb.qs[sb * 16..]);
+            let x_sum = i32::from(xb.bsums[sb]);
+            block_sum += scales[sb] * i32_to_f32(dot_sb) - mins[sb] * i32_to_f32(x_sum);
+        }
+        acc += xb.d * block_sum;
+    }
+    acc
+}
+
+#[inline]
+pub(crate) fn dot_q2_k_q8_k_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> [f32; 4] {
+    [
+        dot_q2_k_q8_k_row(r0, x_blocks),
+        dot_q2_k_q8_k_row(r1, x_blocks),
+        dot_q2_k_q8_k_row(r2, x_blocks),
+        dot_q2_k_q8_k_row(r3, x_blocks),
+    ]
+}
+
+/// Computes 4-row `M = 1` GEMV over `Q2_K` weights and pre-quantized [`BlockQ8K`] activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_q2_k_q8_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8K],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * Q2_K_BLOCK_ELEMENTS;
+    let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q2_K, output.len(), weights, cols)?;
+    let blocks_per_row = cols / Q2_K_BLOCK_ELEMENTS;
+    check_q8_block_len("gemv_q2_k_q8_k", weights, blocks_per_row, x_blocks.len())?;
+    run_4row_parallel_gemv(
+        output,
+        weights.as_bytes(),
+        rows,
+        blocks_per_row * Q2_K_BLOCK_BYTES,
+        x_blocks,
+        dot_q2_k_q8_k_4row,
+        dot_q2_k_q8_k_row,
+    );
+    Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q2_K` weights using a shared [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q2_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_q2_k_q8_k(output, weights, input.blocks())
+}
+
+#[inline]
+pub(crate) fn dot_q3_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut q = [0_i8; Q3_K_BLOCK_ELEMENTS];
+    let mut scales = [0.0_f32; 16];
+    for (wb, xb) in w_blocks.chunks_exact(Q3_K_BLOCK_BYTES).zip(x_blocks.iter()) {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let Ok(blk) = <&[u8; Q3_K_BLOCK_BYTES]>::try_from(wb) else {
+            break;
+        };
+        unpack_q3_k_block_i8(blk, &mut q, &mut scales);
+        let mut block_sum = 0.0_f32;
+        for (sb, &dl) in scales.iter().enumerate() {
+            let dot_sb = dot16_i8(&q[sb * 16..], &xb.qs[sb * 16..]);
+            block_sum += dl * i32_to_f32(dot_sb);
+        }
+        acc += xb.d * block_sum;
+    }
+    acc
+}
+
+#[inline]
+pub(crate) fn dot_q3_k_q8_k_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> [f32; 4] {
+    [
+        dot_q3_k_q8_k_row(r0, x_blocks),
+        dot_q3_k_q8_k_row(r1, x_blocks),
+        dot_q3_k_q8_k_row(r2, x_blocks),
+        dot_q3_k_q8_k_row(r3, x_blocks),
+    ]
+}
+
+/// Computes 4-row `M = 1` GEMV over `Q3_K` weights and pre-quantized [`BlockQ8K`] activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_q3_k_q8_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8K],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * Q3_K_BLOCK_ELEMENTS;
+    let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q3_K, output.len(), weights, cols)?;
+    let blocks_per_row = cols / Q3_K_BLOCK_ELEMENTS;
+    check_q8_block_len("gemv_q3_k_q8_k", weights, blocks_per_row, x_blocks.len())?;
+    run_4row_parallel_gemv(
+        output,
+        weights.as_bytes(),
+        rows,
+        blocks_per_row * Q3_K_BLOCK_BYTES,
+        x_blocks,
+        dot_q3_k_q8_k_4row,
+        dot_q3_k_q8_k_row,
+    );
+    Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q3_K` weights using a shared [`QuantizedInputQ8K`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q3_k(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8K,
+) -> Result<(), K3Error> {
+    gemv_q3_k_q8_k(output, weights, input.blocks())
+}
+
+#[inline]
+pub(crate) fn dot_q4_1_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut q = [0_i8; Q4_1_BLOCK_ELEMENTS];
+    for (wb, xb) in w_blocks.chunks_exact(Q4_1_BLOCK_BYTES).zip(x_blocks.iter()) {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let Ok(blk) = <&[u8; Q4_1_BLOCK_BYTES]>::try_from(wb) else {
+            break;
+        };
+        let (d, m) = unpack_q4_1_block_i8(blk, &mut q);
+        let dot_b = dot32_i8(&q, &xb.qs);
+        let sum_x = sum32_i8(&xb.qs);
+        acc += xb.d * (d * i32_to_f32(dot_b) + m * i32_to_f32(sum_x));
+    }
+    acc
+}
+
+#[inline]
+pub(crate) fn dot_q4_1_q8_0_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> [f32; 4] {
+    [
+        dot_q4_1_q8_0_row(r0, x_blocks),
+        dot_q4_1_q8_0_row(r1, x_blocks),
+        dot_q4_1_q8_0_row(r2, x_blocks),
+        dot_q4_1_q8_0_row(r3, x_blocks),
+    ]
+}
+
+/// Computes 4-row `M = 1` GEMV over `Q4_1` weights and pre-quantized [`BlockQ8_0`] activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_q4_1_q8_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * Q4_1_BLOCK_ELEMENTS;
+    let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q4_1, output.len(), weights, cols)?;
+    let blocks_per_row = cols / Q4_1_BLOCK_ELEMENTS;
+    check_q8_block_len("gemv_q4_1_q8_0", weights, blocks_per_row, x_blocks.len())?;
+    run_4row_parallel_gemv(
+        output,
+        weights.as_bytes(),
+        rows,
+        blocks_per_row * Q4_1_BLOCK_BYTES,
+        x_blocks,
+        dot_q4_1_q8_0_4row,
+        dot_q4_1_q8_0_row,
+    );
+    Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q4_1` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q4_1(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_q4_1_q8_0(output, weights, input.blocks())
+}
+
+#[inline]
+pub(crate) fn dot_q5_1_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut q = [0_i8; Q5_1_BLOCK_ELEMENTS];
+    for (wb, xb) in w_blocks.chunks_exact(Q5_1_BLOCK_BYTES).zip(x_blocks.iter()) {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let Ok(blk) = <&[u8; Q5_1_BLOCK_BYTES]>::try_from(wb) else {
+            break;
+        };
+        let (d, m) = unpack_q5_1_block_i8(blk, &mut q);
+        let dot_b = dot32_i8(&q, &xb.qs);
+        let sum_x = sum32_i8(&xb.qs);
+        acc += xb.d * (d * i32_to_f32(dot_b) + m * i32_to_f32(sum_x));
+    }
+    acc
+}
+
+#[inline]
+pub(crate) fn dot_q5_1_q8_0_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> [f32; 4] {
+    [
+        dot_q5_1_q8_0_row(r0, x_blocks),
+        dot_q5_1_q8_0_row(r1, x_blocks),
+        dot_q5_1_q8_0_row(r2, x_blocks),
+        dot_q5_1_q8_0_row(r3, x_blocks),
+    ]
+}
+
+/// Computes 4-row `M = 1` GEMV over `Q5_1` weights and pre-quantized [`BlockQ8_0`] activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_q5_1_q8_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * Q5_1_BLOCK_ELEMENTS;
+    let (rows, _) = validate_quant_matvec_dimensions(QuantType::Q5_1, output.len(), weights, cols)?;
+    let blocks_per_row = cols / Q5_1_BLOCK_ELEMENTS;
+    check_q8_block_len("gemv_q5_1_q8_0", weights, blocks_per_row, x_blocks.len())?;
+    run_4row_parallel_gemv(
+        output,
+        weights.as_bytes(),
+        rows,
+        blocks_per_row * Q5_1_BLOCK_BYTES,
+        x_blocks,
+        dot_q5_1_q8_0_4row,
+        dot_q5_1_q8_0_row,
+    );
+    Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `Q5_1` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_q5_1(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_q5_1_q8_0(output, weights, input.blocks())
+}
+
+#[inline]
+pub(crate) fn dot_iq4_nl_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 {
+    let mut acc = 0.0_f32;
+    let mut q = [0_i8; IQ4_NL_BLOCK_ELEMENTS];
+    for (wb, xb) in w_blocks
+        .chunks_exact(IQ4_NL_BLOCK_BYTES)
+        .zip(x_blocks.iter())
+    {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let Ok(blk) = <&[u8; IQ4_NL_BLOCK_BYTES]>::try_from(wb) else {
+            break;
+        };
+        let d = unpack_iq4_nl_block_i8(blk, &mut q);
+        if d != 0.0 {
+            let dot_b = dot_i8_vector(&q, &xb.qs);
+            acc += (d * xb.d) * i32_to_f32(dot_b);
+        }
+    }
+    acc
+}
+
+#[inline]
+pub(crate) fn dot_iq4_nl_q8_0_4row(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8_0],
+) -> [f32; 4] {
+    [
+        dot_iq4_nl_q8_0_row(r0, x_blocks),
+        dot_iq4_nl_q8_0_row(r1, x_blocks),
+        dot_iq4_nl_q8_0_row(r2, x_blocks),
+        dot_iq4_nl_q8_0_row(r3, x_blocks),
+    ]
+}
+
+/// Computes 4-row `M = 1` GEMV over `IQ4_NL` weights and pre-quantized [`BlockQ8_0`] activations.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn gemv_iq4_nl_q8_0(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let cols = x_blocks.len() * IQ4_NL_BLOCK_ELEMENTS;
+    let (rows, _) =
+        validate_quant_matvec_dimensions(QuantType::IQ4_NL, output.len(), weights, cols)?;
+    let blocks_per_row = cols / IQ4_NL_BLOCK_ELEMENTS;
+    check_q8_block_len("gemv_iq4_nl_q8_0", weights, blocks_per_row, x_blocks.len())?;
+    run_4row_parallel_gemv(
+        output,
+        weights.as_bytes(),
+        rows,
+        blocks_per_row * IQ4_NL_BLOCK_BYTES,
+        x_blocks,
+        dot_iq4_nl_q8_0_4row,
+        dot_iq4_nl_q8_0_row,
+    );
+    Ok(())
+}
+
+/// Computes parallel 4-row `M = 1` GEMV over `IQ4_NL` weights using a shared [`QuantizedInputQ8_0`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on quantization type, dimension, or block count mismatch.
+pub fn matvec_prequant_iq4_nl(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &QuantizedInputQ8_0,
+) -> Result<(), K3Error> {
+    gemv_iq4_nl_q8_0(output, weights, input.blocks())
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -4494,5 +4843,108 @@ mod tests {
                 "matvec_prequant_i2_s got={got} vs exact q8 grid vec_dot_i2_s={fp_ref}"
             );
         }
+    }
+
+    #[test]
+    fn test_gemv_q2k_q3k_q4_1_q5_1_iq4_nl_parity() {
+        let rows = 5_usize;
+        let cols = 512_usize;
+        let x = test_f32_row(cols, 11);
+        let q8k_buf = QuantizedInputQ8K::from_f32(&x).unwrap();
+        let q8_0_buf = QuantizedInputQ8_0::from_f32(&x).unwrap();
+        let d16 = 0x3C00_u16.to_le_bytes();
+
+        let make_blocks = |blk_bytes: usize, has_min: bool| -> Vec<u8> {
+            let nb = rows * (cols / if blk_bytes >= 84 { 256 } else { 32 });
+            let mut raw = vec![0x2A_u8; nb * blk_bytes];
+            for b in 0..nb {
+                let off = b * blk_bytes;
+                if blk_bytes == Q2_K_BLOCK_BYTES {
+                    raw[off + 80..off + 82].copy_from_slice(&d16);
+                    raw[off + 82..off + 84].copy_from_slice(&0x3400_u16.to_le_bytes());
+                } else if blk_bytes == Q3_K_BLOCK_BYTES {
+                    raw[off + 108..off + 110].copy_from_slice(&d16);
+                } else {
+                    raw[off..off + 2].copy_from_slice(&d16);
+                    if has_min {
+                        raw[off + 2..off + 4].copy_from_slice(&0xB400_u16.to_le_bytes());
+                    }
+                }
+            }
+            raw
+        };
+
+        let mut x_q8k_f32 = Vec::with_capacity(cols);
+        for blk in q8k_buf.blocks() {
+            for &q in &blk.qs {
+                x_q8k_f32.push(blk.d * f32::from(q));
+            }
+        }
+        let mut x_q8_0_f32 = Vec::with_capacity(cols);
+        for blk in q8_0_buf.blocks() {
+            for &q in &blk.qs {
+                x_q8_0_f32.push(blk.d * f32::from(q));
+            }
+        }
+        let check_parity = |name: &str, got: &[f32], ref_grid: &[f32], ref_v: &[f32]| {
+            for (a, b) in got.iter().zip(ref_grid) {
+                assert!(
+                    (a - b).abs() <= b.abs().max(1.0) * 1e-4,
+                    "{name} grid {a} vs {b}"
+                );
+            }
+            let (mut d, mut na, mut nb) = (0.0_f32, 0.0_f32, 0.0_f32);
+            for (&a, &b) in got.iter().zip(ref_v) {
+                d += a * b;
+                na += a * a;
+                nb += b * b;
+            }
+            let similarity = d / (na.sqrt() * nb.sqrt()).max(1e-12);
+            assert!(
+                similarity > 0.999,
+                "{name} cosine similarity {similarity} <= 0.999"
+            );
+        };
+
+        let shape = [cols, rows];
+        let mut out_q8 = vec![0.0_f32; rows];
+        let mut out_ref_grid = vec![0.0_f32; rows];
+        let mut out_ref = vec![0.0_f32; rows];
+
+        let r_q2 = make_blocks(Q2_K_BLOCK_BYTES, false);
+        let v_q2 = TensorView::from_bytes("q2", QuantType::Q2_K, &shape, 0, &r_q2).unwrap();
+        matvec_prequant_q2_k(&mut out_q8, &v_q2, &q8k_buf).unwrap();
+        crate::quant::vec_dot_q2_k(&mut out_ref_grid, &v_q2, &x_q8k_f32).unwrap();
+        crate::quant::vec_dot_q2_k(&mut out_ref, &v_q2, &x).unwrap();
+        check_parity("Q2_K", &out_q8, &out_ref_grid, &out_ref);
+
+        let r_q3 = make_blocks(Q3_K_BLOCK_BYTES, false);
+        let v_q3 = TensorView::from_bytes("q3", QuantType::Q3_K, &shape, 0, &r_q3).unwrap();
+        matvec_prequant_q3_k(&mut out_q8, &v_q3, &q8k_buf).unwrap();
+        crate::quant::vec_dot_q3_k(&mut out_ref_grid, &v_q3, &x_q8k_f32).unwrap();
+        crate::quant::vec_dot_q3_k(&mut out_ref, &v_q3, &x).unwrap();
+        check_parity("Q3_K", &out_q8, &out_ref_grid, &out_ref);
+
+        let r_q41 = make_blocks(Q4_1_BLOCK_BYTES, true);
+        let v_q41 = TensorView::from_bytes("q4_1", QuantType::Q4_1, &shape, 0, &r_q41).unwrap();
+        matvec_prequant_q4_1(&mut out_q8, &v_q41, &q8_0_buf).unwrap();
+        crate::quant::vec_dot_q4_1(&mut out_ref_grid, &v_q41, &x_q8_0_f32).unwrap();
+        crate::quant::vec_dot_q4_1(&mut out_ref, &v_q41, &x).unwrap();
+        check_parity("Q4_1", &out_q8, &out_ref_grid, &out_ref);
+
+        let r_q51 = make_blocks(Q5_1_BLOCK_BYTES, true);
+        let v_q51 = TensorView::from_bytes("q5_1", QuantType::Q5_1, &shape, 0, &r_q51).unwrap();
+        matvec_prequant_q5_1(&mut out_q8, &v_q51, &q8_0_buf).unwrap();
+        crate::quant::vec_dot_q5_1(&mut out_ref_grid, &v_q51, &x_q8_0_f32).unwrap();
+        crate::quant::vec_dot_q5_1(&mut out_ref, &v_q51, &x).unwrap();
+        check_parity("Q5_1", &out_q8, &out_ref_grid, &out_ref);
+
+        let r_iq4nl = make_blocks(IQ4_NL_BLOCK_BYTES, false);
+        let v_iq4nl =
+            TensorView::from_bytes("iq4nl", QuantType::IQ4_NL, &shape, 0, &r_iq4nl).unwrap();
+        matvec_prequant_iq4_nl(&mut out_q8, &v_iq4nl, &q8_0_buf).unwrap();
+        crate::quant::vec_dot_iq4_nl(&mut out_ref_grid, &v_iq4nl, &x_q8_0_f32).unwrap();
+        crate::quant::vec_dot_iq4_nl(&mut out_ref, &v_iq4nl, &x).unwrap();
+        check_parity("IQ4_NL", &out_q8, &out_ref_grid, &out_ref);
     }
 }
