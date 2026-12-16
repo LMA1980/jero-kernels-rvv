@@ -1221,22 +1221,20 @@ mod tests {
                     buf[j] = tmp[i - 1 - j];
                 }
                 buf[i] = b'\n';
-                let _wr: isize;
                 core::arch::asm!(
                     "ecall",
                     in("a7") SYS_WRITE,
                     in("a0") fd,
                     in("a1") buf.as_ptr(),
                     in("a2") i + 1,
-                    lateout("a0") _wr,
+                    lateout("a0") _,
                     options(nostack),
                 );
-                let _cl: isize;
                 core::arch::asm!(
                     "ecall",
                     in("a7") SYS_CLOSE,
                     in("a0") fd,
-                    lateout("a0") _cl,
+                    lateout("a0") _,
                     options(nostack),
                 );
             }
