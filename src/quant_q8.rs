@@ -1789,33 +1789,32 @@ pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     F1: Fn(&[u8], &[X]) -> f32 + Sync,
 {
     #[cfg(not(miri))]
-    const PARALLEL_MIN_ROWS: usize = 64;
-    #[cfg(not(miri))]
-    const PARALLEL_CHUNK_ROWS: usize = 64;
-
-    #[cfg(not(miri))]
-    if rows >= PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
-        output[..rows]
-            .par_chunks_mut(PARALLEL_CHUNK_ROWS)
-            .enumerate()
-            .for_each(|(chunk_idx, out_chunk)| {
-                let row_start = chunk_idx * PARALLEL_CHUNK_ROWS;
-                let byte_start = row_start * row_stride_bytes;
-                let byte_end = (row_start + out_chunk.len()) * row_stride_bytes;
-                run_4row_rows_impl(
-                    out_chunk,
-                    &raw_bytes[byte_start..byte_end],
-                    out_chunk.len(),
-                    row_stride_bytes,
-                    0,
-                    row_stride_bytes,
-                    x_blocks,
-                    false,
-                    &kernel_4x,
-                    &kernel_1x,
-                );
-            });
-        return;
+    {
+        let threads = rayon::current_num_threads().max(1);
+        if threads > 1 && rows >= 128 && rows.saturating_mul(x_blocks.len()) >= 512 {
+            let chunk_rows = rows.div_ceil(threads * 2).max(64).next_multiple_of(4);
+            output[..rows]
+                .par_chunks_mut(chunk_rows)
+                .enumerate()
+                .for_each(|(chunk_idx, out_chunk)| {
+                    let row_start = chunk_idx * chunk_rows;
+                    let byte_start = row_start * row_stride_bytes;
+                    let byte_end = (row_start + out_chunk.len()) * row_stride_bytes;
+                    run_4row_rows_impl(
+                        out_chunk,
+                        &raw_bytes[byte_start..byte_end],
+                        out_chunk.len(),
+                        row_stride_bytes,
+                        0,
+                        row_stride_bytes,
+                        x_blocks,
+                        false,
+                        &kernel_4x,
+                        &kernel_1x,
+                    );
+                });
+            return;
+        }
     }
 
     run_4row_rows_impl(

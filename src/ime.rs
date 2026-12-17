@@ -166,7 +166,7 @@ pub fn tile_dot_scalar(a: &[i8], b: &[i8], k_chunks: usize) -> [i32; TILE_C] {
 #[allow(unused_assignments)]
 #[expect(
     clippy::too_many_lines,
-    reason = "8-column unrolled RVV 1.0 widening tile inner loop"
+    reason = "2x8-row unrolled RVV 1.0 widening tile inner loop reusing B loads across paired A rows"
 )]
 pub(crate) fn tile_dot_rvv_rows(
     a: &[i8],
@@ -186,15 +186,184 @@ pub(crate) fn tile_dot_rvv_rows(
         "tile slices shorter than k_chunks * TILE_BYTES"
     );
 
-    for i in 0..m_bound {
-        // SAFETY: `a` and `b` hold at least `k_chunks * 128` bytes (`i < 8`), and `c` holds 64 `i32`s
-        // (`i * 8 + 8 <= 64`). `vsetivli zero, 16, e8, m1` sets `vl = 16` on all RVV 1.0 CPUs
+    let mut row_idx = 0_usize;
+    while row_idx + 1 < m_bound {
+        // SAFETY: `a` and `b` hold at least `k_chunks * 128` bytes (`row_idx + 1 < 8`), and `c` holds 64 `i32`s.
+        // Paired `A` rows (`row_idx`, `row_idx + 1`) share loaded `B` column vectors (`v9..v12`), halving L1 B loads.
+        unsafe {
+            let mut pa = a.as_ptr().add(row_idx * TILE_K);
+            let mut pb = b.as_ptr();
+            let mut chunks_rem = k_chunks;
+            let pc0 = c.as_mut_ptr().add(row_idx * TILE_N);
+            let pc1 = c.as_mut_ptr().add((row_idx + 1) * TILE_N);
+            core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
+                "vmv.v.i v1, 0",
+                "vmv.v.i v2, 0",
+                "vmv.v.i v3, 0",
+                "vmv.v.i v4, 0",
+                "vmv.v.i v5, 0",
+                "vmv.v.i v6, 0",
+                "vmv.v.i v7, 0",
+                "vmv.v.i v24, 0",
+                "vmv.v.i v25, 0",
+                "vmv.v.i v26, 0",
+                "vmv.v.i v27, 0",
+                "vmv.v.i v28, 0",
+                "vmv.v.i v29, 0",
+                "vmv.v.i v30, 0",
+                "vmv.v.i v31, 0",
+                "2:",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "addi t3, {pa}, 16",
+                "vle8.v v8, ({pa})",
+                "vle8.v v13, (t3)",
+                "addi t0, {pb}, 16",
+                "addi t1, {pb}, 32",
+                "addi t2, {pb}, 48",
+                "vle8.v v9, ({pb})",
+                "vle8.v v10, (t0)",
+                "vle8.v v11, (t1)",
+                "vle8.v v12, (t2)",
+                "vwmul.vv v16, v8, v9",
+                "vwmul.vv v18, v8, v10",
+                "vwmul.vv v20, v8, v11",
+                "vwmul.vv v22, v8, v12",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v0, v16, v0",
+                "vwredsum.vs v1, v18, v1",
+                "vwredsum.vs v2, v20, v2",
+                "vwredsum.vs v3, v22, v3",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vwmul.vv v16, v13, v9",
+                "vwmul.vv v18, v13, v10",
+                "vwmul.vv v20, v13, v11",
+                "vwmul.vv v22, v13, v12",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v24, v16, v24",
+                "vwredsum.vs v25, v18, v25",
+                "vwredsum.vs v26, v20, v26",
+                "vwredsum.vs v27, v22, v27",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "addi t0, {pb}, 64",
+                "addi t1, {pb}, 80",
+                "addi t2, {pb}, 96",
+                "addi t3, {pb}, 112",
+                "vle8.v v9, (t0)",
+                "vle8.v v10, (t1)",
+                "vle8.v v11, (t2)",
+                "vle8.v v12, (t3)",
+                "vwmul.vv v16, v8, v9",
+                "vwmul.vv v18, v8, v10",
+                "vwmul.vv v20, v8, v11",
+                "vwmul.vv v22, v8, v12",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v4, v16, v4",
+                "vwredsum.vs v5, v18, v5",
+                "vwredsum.vs v6, v20, v6",
+                "vwredsum.vs v7, v22, v7",
+                "vsetivli zero, 16, e8, m1, ta, ma",
+                "vwmul.vv v16, v13, v9",
+                "vwmul.vv v18, v13, v10",
+                "vwmul.vv v20, v13, v11",
+                "vwmul.vv v22, v13, v12",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v28, v16, v28",
+                "vwredsum.vs v29, v18, v29",
+                "vwredsum.vs v30, v20, v30",
+                "vwredsum.vs v31, v22, v31",
+                "addi {pa}, {pa}, 128",
+                "addi {pb}, {pb}, 128",
+                "addi {chunks_rem}, {chunks_rem}, -1",
+                "bnez {chunks_rem}, 2b",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v0",
+                "sw t0, 0({pc0})",
+                "vmv.x.s t1, v1",
+                "sw t1, 4({pc0})",
+                "vmv.x.s t2, v2",
+                "sw t2, 8({pc0})",
+                "vmv.x.s t3, v3",
+                "sw t3, 12({pc0})",
+                "vmv.x.s t0, v4",
+                "sw t0, 16({pc0})",
+                "vmv.x.s t1, v5",
+                "sw t1, 20({pc0})",
+                "vmv.x.s t2, v6",
+                "sw t2, 24({pc0})",
+                "vmv.x.s t3, v7",
+                "sw t3, 28({pc0})",
+                "vmv.x.s t0, v24",
+                "sw t0, 0({pc1})",
+                "vmv.x.s t1, v25",
+                "sw t1, 4({pc1})",
+                "vmv.x.s t2, v26",
+                "sw t2, 8({pc1})",
+                "vmv.x.s t3, v27",
+                "sw t3, 12({pc1})",
+                "vmv.x.s t0, v28",
+                "sw t0, 16({pc1})",
+                "vmv.x.s t1, v29",
+                "sw t1, 20({pc1})",
+                "vmv.x.s t2, v30",
+                "sw t2, 24({pc1})",
+                "vmv.x.s t3, v31",
+                "sw t3, 28({pc1})",
+                pa = inout(reg) pa,
+                pb = inout(reg) pb,
+                chunks_rem = inout(reg) chunks_rem,
+                pc0 = in(reg) pc0,
+                pc1 = in(reg) pc1,
+                out("t0") _,
+                out("t1") _,
+                out("t2") _,
+                out("t3") _,
+                out("v0") _,
+                out("v1") _,
+                out("v2") _,
+                out("v3") _,
+                out("v4") _,
+                out("v5") _,
+                out("v6") _,
+                out("v7") _,
+                out("v8") _,
+                out("v9") _,
+                out("v10") _,
+                out("v11") _,
+                out("v12") _,
+                out("v13") _,
+                out("v16") _,
+                out("v17") _,
+                out("v18") _,
+                out("v19") _,
+                out("v20") _,
+                out("v21") _,
+                out("v22") _,
+                out("v23") _,
+                out("v24") _,
+                out("v25") _,
+                out("v26") _,
+                out("v27") _,
+                out("v28") _,
+                out("v29") _,
+                out("v30") _,
+                out("v31") _,
+                options(nostack),
+            );
+        }
+        row_idx += 2;
+    }
+
+    if row_idx < m_bound {
+        // SAFETY: `a` and `b` hold at least `k_chunks * 128` bytes (`row_idx < 8`), and `c` holds 64 `i32`s
+        // (`row_idx * 8 + 8 <= 64`). `vsetivli zero, 16, e8, m1` sets `vl = 16` on all RVV 1.0 CPUs
         // (`VLEN >= 128`), so both `X100` (`zvl256b`) and `A100` (`zvl1024b`) execute safely.
         unsafe {
-            let mut pa = a.as_ptr().add(i * TILE_K);
+            let mut pa = a.as_ptr().add(row_idx * TILE_K);
             let mut pb = b.as_ptr();
-            let mut n = k_chunks;
-            let pc = c.as_mut_ptr().add(i * TILE_N);
+            let mut chunks_rem = k_chunks;
+            let pc = c.as_mut_ptr().add(row_idx * TILE_N);
             core::arch::asm!(
                 "vsetivli zero, 1, e32, m1, ta, ma",
                 "vmv.v.i v0, 0",
@@ -244,8 +413,8 @@ pub(crate) fn tile_dot_rvv_rows(
                 "vwredsum.vs v7, v22, v7",
                 "addi {pa}, {pa}, 128",
                 "addi {pb}, {pb}, 128",
-                "addi {n}, {n}, -1",
-                "bnez {n}, 2b",
+                "addi {chunks_rem}, {chunks_rem}, -1",
+                "bnez {chunks_rem}, 2b",
                 "vsetivli zero, 1, e32, m1, ta, ma",
                 "vmv.x.s t0, v0",
                 "sw t0, 0({pc})",
@@ -265,7 +434,7 @@ pub(crate) fn tile_dot_rvv_rows(
                 "sw t3, 28({pc})",
                 pa = inout(reg) pa,
                 pb = inout(reg) pb,
-                n = inout(reg) n,
+                chunks_rem = inout(reg) chunks_rem,
                 pc = in(reg) pc,
                 out("t0") _,
                 out("t1") _,

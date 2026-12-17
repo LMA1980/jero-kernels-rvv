@@ -5,6 +5,8 @@
 //! with numerically stable softmax and token-interleaved KV cache indexing.
 
 use jero_core::K3Error;
+#[cfg(not(miri))]
+use rayon::prelude::*;
 use std::ops::Range;
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -551,6 +553,156 @@ fn validate_prefill_args(
     Ok(group_size)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-head GQA causal attention helper parameterized over KV offset, range, and scratch"
+)]
+fn gqa_attend_head_into(
+    out_slice: &mut [f32],
+    q_slice: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    head_dim: usize,
+    kv_row_stride: usize,
+    kv_head_offset: usize,
+    valid_start: usize,
+    valid_end: usize,
+    config: AttentionMaskConfig,
+    scores: &mut [f32],
+) {
+    let active_len = valid_end.saturating_sub(valid_start);
+    for (slot, s) in scores.iter_mut().zip(valid_start..valid_end) {
+        let kv_off = s * kv_row_stride + kv_head_offset;
+        let k_slice = &k_cache[kv_off..kv_off + head_dim];
+        let mut score = dot_f32(q_slice, k_slice) * config.scale;
+        if let Some(cap) = config.logit_softcap {
+            score = cap * (score / cap).tanh();
+        }
+        *slot = score;
+    }
+
+    if active_len > 0 {
+        softmax_scores_inplace(scores);
+    }
+
+    out_slice.fill(0.0_f32);
+    for (s, &weight) in (valid_start..valid_end).zip(scores.iter()) {
+        if weight == 0.0_f32 {
+            continue;
+        }
+        let kv_off = s * kv_row_stride + kv_head_offset;
+        let v_slice = &v_cache[kv_off..kv_off + head_dim];
+        axpy_f32(out_slice, v_slice, weight);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single-query GQA prefill pass parameterized over KV-head range and score scratch"
+)]
+fn gqa_prefill_single_query(
+    out_tok: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    m_idx: usize,
+    n_heads_q: usize,
+    head_dim: usize,
+    total_seq_len: usize,
+    kv_row_stride: usize,
+    kv_head_range: &Range<usize>,
+    group_size: usize,
+    config: AttentionMaskConfig,
+    score_buf: &mut [f32],
+) {
+    let query_pos = config.start_pos + m_idx;
+    let valid_end = (query_pos + 1).min(total_seq_len);
+    let valid_start = config
+        .sliding_window
+        .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
+    let active_len = valid_end.saturating_sub(valid_start);
+    let scores = &mut score_buf[..active_len];
+
+    for kv_h in kv_head_range.clone() {
+        let local_q_base = (kv_h - kv_head_range.start) * group_size;
+        let kv_head_offset = kv_h * head_dim;
+        for g in 0..group_size {
+            let global_q_h = kv_h * group_size + g;
+            let local_q_h = local_q_base + g;
+            let q_slice = &q[(m_idx * n_heads_q + global_q_h) * head_dim..][..head_dim];
+            let out_slice = &mut out_tok[local_q_h * head_dim..][..head_dim];
+            gqa_attend_head_into(
+                out_slice,
+                q_slice,
+                k_cache,
+                v_cache,
+                head_dim,
+                kv_row_stride,
+                kv_head_offset,
+                valid_start,
+                valid_end,
+                config,
+                scores,
+            );
+        }
+    }
+}
+
+#[cfg(not(miri))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "head-parallel single-token GQA decode dispatcher"
+)]
+fn gqa_decode_parallel_heads_into(
+    out: &mut [f32],
+    q: &[f32],
+    k_cache: &[f32],
+    v_cache: &[f32],
+    head_dim: usize,
+    total_seq_len: usize,
+    kv_row_stride: usize,
+    kv_head_range: &Range<usize>,
+    group_size: usize,
+    config: AttentionMaskConfig,
+) {
+    let query_pos = config.start_pos;
+    let valid_end = (query_pos + 1).min(total_seq_len);
+    let valid_start = config
+        .sliding_window
+        .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
+    let active_len = valid_end.saturating_sub(valid_start);
+    out.par_chunks_exact_mut(head_dim)
+        .enumerate()
+        .for_each(|(local_q_h, out_slice)| {
+            let kv_h = kv_head_range.start + local_q_h / group_size;
+            let g = local_q_h % group_size;
+            let global_q_h = kv_h * group_size + g;
+            let kv_head_offset = kv_h * head_dim;
+            let q_slice = &q[global_q_h * head_dim..][..head_dim];
+            let mut stack_scores = [0.0_f32; 2048];
+            let mut heap_scores = Vec::new();
+            let scores: &mut [f32] = if active_len <= stack_scores.len() {
+                &mut stack_scores[..active_len]
+            } else {
+                heap_scores.resize(active_len, 0.0_f32);
+                &mut heap_scores[..active_len]
+            };
+            gqa_attend_head_into(
+                out_slice,
+                q_slice,
+                k_cache,
+                v_cache,
+                head_dim,
+                kv_row_stride,
+                kv_head_offset,
+                valid_start,
+                valid_end,
+                config,
+                scores,
+            );
+        });
+}
+
 /// Strided-KV-cache GQA prefill over a KV-head range (`#93`), supporting KV caches whose token
 /// row stride exceeds `n_heads_kv * head_dim` (padded/paged KV layouts) with KV-head outer grouping.
 ///
@@ -598,55 +750,79 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
     }
 
     let local_q_heads = kv_head_range.len() * group_size;
+    let q_stride = local_q_heads * head_dim;
 
-    // Outer loop by KV head maximizes L1/L2 reuse of `[0..total_seq_len, kv_h, head_dim]`
-    // across all `m` query tokens and `group_size` Q heads sharing that KV head.
-    for kv_h in kv_head_range.clone() {
-        let local_q_base = (kv_h - kv_head_range.start) * group_size;
-        let kv_head_offset = kv_h * head_dim;
+    #[cfg(not(miri))]
+    if m == 1 && local_q_heads >= 8 && total_seq_len >= 64 && rayon::current_num_threads() > 1 {
+        gqa_decode_parallel_heads_into(
+            out,
+            q,
+            k_cache,
+            v_cache,
+            head_dim,
+            total_seq_len,
+            kv_row_stride,
+            &kv_head_range,
+            group_size,
+            config,
+        );
+        return Ok(());
+    }
 
-        for m_idx in 0..m {
-            let query_pos = config.start_pos + m_idx;
-            let valid_end = (query_pos + 1).min(total_seq_len);
-            let valid_start = config
-                .sliding_window
-                .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
-            let active_len = valid_end.saturating_sub(valid_start);
-            let score_buf = &mut scores_scratch[..active_len];
+    #[cfg(not(miri))]
+    if m >= 4 && m.saturating_mul(local_q_heads) >= 16 && rayon::current_num_threads() > 1 {
+        out.par_chunks_exact_mut(q_stride)
+            .enumerate()
+            .for_each(|(m_idx, out_tok)| {
+                let query_pos = config.start_pos + m_idx;
+                let valid_end = (query_pos + 1).min(total_seq_len);
+                let valid_start = config
+                    .sliding_window
+                    .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
+                let active_len = valid_end.saturating_sub(valid_start);
+                let mut stack_scores = [0.0_f32; 2048];
+                let mut heap_scores = Vec::new();
+                let score_buf: &mut [f32] = if active_len <= stack_scores.len() {
+                    &mut stack_scores[..active_len]
+                } else {
+                    heap_scores.resize(active_len, 0.0_f32);
+                    &mut heap_scores[..active_len]
+                };
+                gqa_prefill_single_query(
+                    out_tok,
+                    q,
+                    k_cache,
+                    v_cache,
+                    m_idx,
+                    n_heads_q,
+                    head_dim,
+                    total_seq_len,
+                    kv_row_stride,
+                    &kv_head_range,
+                    group_size,
+                    config,
+                    score_buf,
+                );
+            });
+        return Ok(());
+    }
 
-            for g in 0..group_size {
-                let global_q_h = kv_h * group_size + g;
-                let local_q_h = local_q_base + g;
-                let q_slice = &q[(m_idx * n_heads_q + global_q_h) * head_dim..][..head_dim];
-
-                for (slot, s) in score_buf.iter_mut().zip(valid_start..valid_end) {
-                    let kv_off = s * kv_row_stride + kv_head_offset;
-                    let k_slice = &k_cache[kv_off..kv_off + head_dim];
-                    let mut score = dot_f32(q_slice, k_slice) * config.scale;
-                    if let Some(cap) = config.logit_softcap {
-                        score = cap * (score / cap).tanh();
-                    }
-                    *slot = score;
-                }
-
-                if active_len > 0 {
-                    softmax_scores_inplace(score_buf);
-                }
-
-                let out_slice =
-                    &mut out[(m_idx * local_q_heads + local_q_h) * head_dim..][..head_dim];
-                out_slice.fill(0.0_f32);
-
-                for (s, &weight) in (valid_start..valid_end).zip(score_buf.iter()) {
-                    if weight == 0.0_f32 {
-                        continue;
-                    }
-                    let kv_off = s * kv_row_stride + kv_head_offset;
-                    let v_slice = &v_cache[kv_off..kv_off + head_dim];
-                    axpy_f32(out_slice, v_slice, weight);
-                }
-            }
-        }
+    for (m_idx, out_tok) in out.chunks_exact_mut(q_stride).enumerate() {
+        gqa_prefill_single_query(
+            out_tok,
+            q,
+            k_cache,
+            v_cache,
+            m_idx,
+            n_heads_q,
+            head_dim,
+            total_seq_len,
+            kv_row_stride,
+            &kv_head_range,
+            group_size,
+            config,
+            scores_scratch,
+        );
     }
 
     Ok(())
@@ -1464,17 +1640,14 @@ pub fn gated_deltanet_step_f32(
     }
 
     let head_state_len = head_dim * head_dim;
-    for head_idx in 0..n_heads {
+    let update_head = |head_idx: usize, s_h: &mut [f32], out_h: &mut [f32]| {
         let decay = decay_gate[head_idx];
         let gate_beta = beta[head_idx];
         let q_h = &q[head_idx * head_dim..(head_idx + 1) * head_dim];
         let k_h = &k[head_idx * head_dim..(head_idx + 1) * head_dim];
         let v_h = &v[head_idx * head_dim..(head_idx + 1) * head_dim];
-        let out_h = &mut out[head_idx * head_dim..(head_idx + 1) * head_dim];
-        let s_h = &mut state[head_idx * head_state_len..(head_idx + 1) * head_state_len];
 
-        for row_idx in 0..head_dim {
-            let s_row = &mut s_h[row_idx * head_dim..(row_idx + 1) * head_dim];
+        for (row_idx, s_row) in s_h.chunks_exact_mut(head_dim).enumerate() {
             for entry in &mut *s_row {
                 *entry *= decay;
             }
@@ -1483,6 +1656,26 @@ pub fn gated_deltanet_step_f32(
             axpy_f32(s_row, k_h, delta);
             out_h[row_idx] = dot_f32(s_row, q_h);
         }
+    };
+
+    #[cfg(not(miri))]
+    if n_heads >= 4 && rayon::current_num_threads() > 1 {
+        state
+            .par_chunks_exact_mut(head_state_len)
+            .zip(out.par_chunks_exact_mut(head_dim))
+            .enumerate()
+            .for_each(|(head_idx, (s_h, out_h))| {
+                update_head(head_idx, s_h, out_h);
+            });
+        return Ok(());
+    }
+
+    for (head_idx, (s_h, out_h)) in state
+        .chunks_exact_mut(head_state_len)
+        .zip(out.chunks_exact_mut(head_dim))
+        .enumerate()
+    {
+        update_head(head_idx, s_h, out_h);
     }
 
     Ok(())
@@ -2167,5 +2360,107 @@ mod tests {
             }
         }
         assert!(gqa_kv_head_partition(n_kv, n_q, 2, 2).is_none());
+    }
+
+    #[test]
+    fn parallel_decode_gqa_and_deltanet_match_single_thread_miri_safe() {
+        let (n_q, n_kv, head_dim, seq_len) = if cfg!(miri) {
+            (8, 2, 4, 64)
+        } else {
+            (16, 4, 16, 128)
+        };
+        let scale = 1.0_f32 / 4.0_f32;
+        let q = make_wave3_seq(n_q * head_dim, 3, 19, 9.0, 0.1);
+        let k = make_wave3_seq(seq_len * n_kv * head_dim, 5, 17, 8.0, 0.08);
+        let v = make_wave3_seq(seq_len * n_kv * head_dim, 7, 13, 6.0, 0.09);
+
+        let mut out_default = vec![0.0_f32; n_q * head_dim];
+        let mut scratch = vec![0.0_f32; seq_len];
+        gqa_causal_attention_with_scratch_f32(
+            &mut out_default,
+            &q,
+            &k,
+            &v,
+            n_q,
+            n_kv,
+            head_dim,
+            seq_len,
+            scale,
+            &mut scratch,
+        )
+        .unwrap();
+
+        let mut out_single_pool = vec![0.0_f32; n_q * head_dim];
+        #[cfg(not(miri))]
+        {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                gqa_causal_attention_with_scratch_f32(
+                    &mut out_single_pool,
+                    &q,
+                    &k,
+                    &v,
+                    n_q,
+                    n_kv,
+                    head_dim,
+                    seq_len,
+                    scale,
+                    &mut scratch,
+                )
+                .unwrap();
+            });
+            assert_eq!(out_default, out_single_pool);
+        }
+
+        let dn_heads = 8;
+        let dn_dim = 8;
+        let q_dn = make_wave3_seq(dn_heads * dn_dim, 3, 11, 5.0, 0.1);
+        let k_dn = make_wave3_seq(dn_heads * dn_dim, 5, 13, 6.0, 0.1);
+        let v_dn = make_wave3_seq(dn_heads * dn_dim, 7, 17, 8.0, 0.1);
+        let decay = [0.9_f32; 8];
+        let beta = [0.25_f32; 8];
+        let mut st_par = vec![0.1_f32; dn_heads * dn_dim * dn_dim];
+        let mut out_par = vec![0.0_f32; dn_heads * dn_dim];
+        gated_deltanet_step_f32(
+            &mut st_par,
+            &mut out_par,
+            &q_dn,
+            &k_dn,
+            &v_dn,
+            &decay,
+            &beta,
+            dn_heads,
+            dn_dim,
+        )
+        .unwrap();
+
+        #[cfg(not(miri))]
+        {
+            let mut st_1t = vec![0.1_f32; dn_heads * dn_dim * dn_dim];
+            let mut out_1t = vec![0.0_f32; dn_heads * dn_dim];
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                gated_deltanet_step_f32(
+                    &mut st_1t,
+                    &mut out_1t,
+                    &q_dn,
+                    &k_dn,
+                    &v_dn,
+                    &decay,
+                    &beta,
+                    dn_heads,
+                    dn_dim,
+                )
+                .unwrap();
+            });
+            assert_eq!(out_par, out_1t);
+            assert_eq!(st_par, st_1t);
+        }
     }
 }

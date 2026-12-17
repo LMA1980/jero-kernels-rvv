@@ -220,19 +220,62 @@ const fn quant_uses_q8k(quant: QuantType) -> Option<bool> {
 #[inline]
 fn adaptive_n_chunk(n: usize) -> usize {
     let threads = rayon::current_num_threads().max(1);
-    n.div_ceil(threads * 2).clamp(16, 128).next_multiple_of(8)
+    n.div_ceil(threads * 2).max(32).next_multiple_of(8)
 }
 
 #[cfg(not(miri))]
-fn scatter_n_chunks(output: &mut [f32], n: usize, m: usize, chunk_sz: usize, chunks: &[Vec<f32>]) {
-    for (c_idx, chunk) in chunks.iter().enumerate() {
-        let n_start = c_idx * chunk_sz;
-        let w = (n - n_start).min(chunk_sz);
-        for tok in 0..m {
-            let dst_off = tok * n + n_start;
-            let src_off = tok * w;
-            output[dst_off..dst_off + w].copy_from_slice(&chunk[src_off..src_off + w]);
+#[derive(Clone, Copy)]
+struct DisjointColOut {
+    ptr: usize,
+    m: usize,
+    n: usize,
+}
+
+enum GemmDst<'a> {
+    Slice {
+        buf: &'a mut [f32],
+        stride: usize,
+    },
+    #[cfg(not(miri))]
+    DisjointCol {
+        base: *mut f32,
+        n_start: usize,
+        n_len: usize,
+        stride: usize,
+        m: usize,
+    },
+}
+
+impl GemmDst<'_> {
+    #[inline]
+    fn copy_row_slice(&mut self, tok: usize, col_off: usize, src: &[f32]) {
+        match self {
+            Self::Slice { buf, stride } => {
+                let off = tok * *stride + col_off;
+                buf[off..off + src.len()].copy_from_slice(src);
+            }
+            #[cfg(not(miri))]
+            Self::DisjointCol {
+                base,
+                n_start,
+                n_len,
+                stride,
+                m,
+            } => {
+                debug_assert!(tok < *m && col_off + src.len() <= *n_len);
+                // SAFETY: `dispatch_adaptive_n_chunks` assigns disjoint `[n_start..n_start + n_len]`
+                // column ranges per Rayon worker within `[0..m, 0..stride]`, so writes do not alias.
+                unsafe {
+                    let dst_ptr = base.add(tok * *stride + *n_start + col_off);
+                    core::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+                }
+            }
         }
+    }
+
+    #[inline]
+    fn set_scalar(&mut self, tok: usize, col_off: usize, val: f32) {
+        self.copy_row_slice(tok, col_off, core::slice::from_ref(&val));
     }
 }
 
@@ -247,7 +290,7 @@ fn dispatch_adaptive_n_chunks<F>(
     compute_n_tile: F,
 ) -> Result<(), K3Error>
 where
-    F: Fn(usize, usize, &mut [f32]) -> Result<(), K3Error> + Sync,
+    F: Fn(usize, usize, &mut GemmDst<'_>) -> Result<(), K3Error> + Sync,
 {
     #[cfg(not(miri))]
     if rayon::current_num_threads() > 1 {
@@ -256,28 +299,44 @@ where
             if m == 1 {
                 output.par_chunks_mut(chunk_sz).enumerate().try_for_each(
                     |(c_idx, out_chunk)| {
-                        compute_n_tile(c_idx * chunk_sz, out_chunk.len(), out_chunk)
+                        let chunk_n = out_chunk.len();
+                        let mut dst = GemmDst::Slice {
+                            buf: out_chunk,
+                            stride: chunk_n,
+                        };
+                        compute_n_tile(c_idx * chunk_sz, chunk_n, &mut dst)
                     },
                 )?;
                 return Ok(());
             }
             let n_chunks = n.div_ceil(chunk_sz);
-            let chunks: Vec<Vec<f32>> = (0..n_chunks)
-                .into_par_iter()
-                .map(|c_idx| {
-                    let n_start = c_idx * chunk_sz;
-                    let chunk_n = (n - n_start).min(chunk_sz);
-                    let mut local = vec![0.0_f32; m * chunk_n];
-                    compute_n_tile(n_start, chunk_n, &mut local)?;
-                    Ok(local)
-                })
-                .collect::<Result<Vec<_>, K3Error>>()?;
-            scatter_n_chunks(output, n, m, chunk_sz, &chunks);
+            let out_desc = DisjointColOut {
+                ptr: output.as_mut_ptr() as usize,
+                m,
+                n,
+            };
+            (0..n_chunks).into_par_iter().try_for_each(|c_idx| {
+                let d = out_desc;
+                let n_start = c_idx * chunk_sz;
+                let chunk_n = (d.n - n_start).min(chunk_sz);
+                let mut dst = GemmDst::DisjointCol {
+                    base: d.ptr as *mut f32,
+                    n_start,
+                    n_len: chunk_n,
+                    stride: d.n,
+                    m: d.m,
+                };
+                compute_n_tile(n_start, chunk_n, &mut dst)
+            })?;
             return Ok(());
         }
     }
 
-    compute_n_tile(0, n, output)
+    let mut dst = GemmDst::Slice {
+        buf: output,
+        stride: n,
+    };
+    compute_n_tile(0, n, &mut dst)
 }
 
 /// Computes batched/single matrix multiplication using a caller-owned [`PreQuantizedInput`]
@@ -457,21 +516,25 @@ pub fn matmul_prequant_q8_parallel(
     }
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
-    if crate::ime::has_ime() && m >= 4 && quant_uses_q8k(quant).is_some() {
-        let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
-        return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
-            execute_ime_gemm_chunk(
-                quant,
-                raw_bytes,
-                row_stride_bytes,
-                i2_s_scale,
-                n_start,
-                chunk_n,
-                act_ime,
-                dst,
-            );
-            Ok(())
-        });
+    {
+        let use_hw_ime = crate::ime::has_ime();
+        if ((use_hw_ime && m >= 2) || m >= 4) && quant_uses_q8k(quant).is_some() {
+            let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
+            return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
+                execute_ime_gemm_chunk_dst(
+                    quant,
+                    raw_bytes,
+                    row_stride_bytes,
+                    i2_s_scale,
+                    n_start,
+                    chunk_n,
+                    act_ime,
+                    dst,
+                    use_hw_ime,
+                );
+                Ok(())
+            });
+        }
     }
 
     match quant_uses_q8k(quant) {
@@ -564,8 +627,7 @@ pub fn matmul_prequant_q8_parallel(
                             col += c_len;
                         }
                         for (tok, row_acc) in acc.iter().enumerate().take(m_tile) {
-                            let dst_off = (m_start + tok) * chunk_n + row_idx;
-                            dst[dst_off..dst_off + r_rem].copy_from_slice(&row_acc[..r_rem]);
+                            dst.copy_row_slice(m_start + tok, row_idx, &row_acc[..r_rem]);
                         }
                         row_idx += r_rem;
                     }
@@ -590,7 +652,7 @@ fn execute_q8k_gemm_chunk(
     m: usize,
     b_per_row: usize,
     x_all: &[BlockQ8K],
-    dst: &mut [f32],
+    dst: &mut GemmDst<'_>,
 ) {
     type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8K]) -> [f32; 4];
     type Fn1 = fn(&[u8], &[BlockQ8K]) -> f32;
@@ -623,8 +685,7 @@ fn execute_q8k_gemm_chunk(
         for tok in 0..m {
             let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
             let dots = k4(r0, r1, r2, r3, x_tok);
-            let out_off = tok * chunk_n + row_idx;
-            dst[out_off..out_off + 4].copy_from_slice(&dots);
+            dst.copy_row_slice(tok, row_idx, &dots);
         }
         row_idx += 4;
     }
@@ -633,7 +694,7 @@ fn execute_q8k_gemm_chunk(
         let r = &raw_bytes[base..base + row_stride_bytes];
         for tok in 0..m {
             let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            dst[tok * chunk_n + row_idx] = k1(r, x_tok);
+            dst.set_scalar(tok, row_idx, k1(r, x_tok));
         }
         row_idx += 1;
     }
@@ -653,7 +714,7 @@ fn execute_q8_0_gemm_chunk(
     m: usize,
     b_per_row: usize,
     x_all: &[BlockQ8_0],
-    dst: &mut [f32],
+    dst: &mut GemmDst<'_>,
 ) {
     type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8_0]) -> [f32; 4];
     type Fn1 = fn(&[u8], &[BlockQ8_0]) -> f32;
@@ -688,8 +749,7 @@ fn execute_q8_0_gemm_chunk(
                     *v *= scale_mul;
                 }
             }
-            let out_off = tok * chunk_n + row_idx;
-            dst[out_off..out_off + 4].copy_from_slice(&dots);
+            dst.copy_row_slice(tok, row_idx, &dots);
         }
         row_idx += 4;
     }
@@ -698,7 +758,7 @@ fn execute_q8_0_gemm_chunk(
         let r = &raw_bytes[base..base + row_stride_bytes];
         for tok in 0..m {
             let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            dst[tok * chunk_n + row_idx] = k1(r, x_tok) * scale_mul;
+            dst.set_scalar(tok, row_idx, k1(r, x_tok) * scale_mul);
         }
         row_idx += 1;
     }
@@ -725,14 +785,17 @@ pub(crate) fn unpack_super_block_to_ime_tiles(
     w_scales16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
     w_mins16: &mut [[f32; TILE_N]; IME_CHUNKS_PER_SUPER],
 ) -> bool {
-    for tile in b_tiles.iter_mut() {
-        tile.0.fill(0);
-    }
-    for s in w_scales16.iter_mut() {
-        s.fill(0.0);
-    }
-    for m in w_mins16.iter_mut() {
-        m.fill(0.0);
+    let c_chunks = k_elems / TILE_K;
+    if r_count < TILE_N {
+        for tile in b_tiles.iter_mut().take(c_chunks) {
+            tile.0.fill(0);
+        }
+        for s in w_scales16.iter_mut().take(c_chunks) {
+            s.fill(0.0);
+        }
+        for m in w_mins16.iter_mut().take(c_chunks) {
+            m.fill(0.0);
+        }
     }
 
     let mut has_any_min = false;
@@ -1105,7 +1168,7 @@ fn fill_iq16_tiles(
     }
 }
 
-#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "executes 8x16 IME tiles across one N-chunk with portable host/target parity"
@@ -1119,6 +1182,56 @@ pub(crate) fn execute_ime_gemm_chunk(
     chunk_n: usize,
     act_ime: &QuantizedActQ8,
     dst: &mut [f32],
+) {
+    let mut slice_dst = GemmDst::Slice {
+        buf: dst,
+        stride: chunk_n,
+    };
+    let use_hw_ime = cfg!(all(target_arch = "riscv64", not(miri))) && crate::ime::has_ime();
+    execute_ime_gemm_chunk_dst(
+        quant,
+        raw_bytes,
+        row_stride_bytes,
+        i2_s_scale,
+        n_start,
+        chunk_n,
+        act_ime,
+        &mut slice_dst,
+        use_hw_ime,
+    );
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[inline]
+fn tile_vec_bits_eq(a: &[f32; TILE_N], b: &[f32; TILE_N]) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .all(|(x, y)| x.to_bits() == y.to_bits())
+}
+
+#[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "executes 8x16 paired RVV/IME tiles writing directly into disjoint column strips"
+)]
+#[cfg_attr(
+    any(not(target_arch = "riscv64"), miri),
+    expect(
+        unused_variables,
+        reason = "use_hw_ime applies on riscv64 non-miri targets"
+    )
+)]
+fn execute_ime_gemm_chunk_dst(
+    quant: QuantType,
+    raw_bytes: &[u8],
+    row_stride_bytes: usize,
+    i2_s_scale: f32,
+    n_start: usize,
+    chunk_n: usize,
+    act_ime: &QuantizedActQ8,
+    dst: &mut GemmDst<'_>,
+    use_hw_ime: bool,
 ) {
     let m = act_ime.m();
     let k = act_ime.k();
@@ -1161,27 +1274,36 @@ pub(crate) fn execute_ime_gemm_chunk(
 
             for mt in 0..m_tiles {
                 let active_m = (m - mt * TILE_M).min(TILE_M);
-                for ci in 0..c_chunks {
+                let mut ci = 0_usize;
+                while ci < c_chunks {
                     let g_chunk = chunk_start + ci;
-                    let a_ptr = a_tiles[mt * k_chunks_total + g_chunk]
-                        .as_bytes()
-                        .as_ptr()
-                        .cast::<i8>();
-                    let b_ptr = b_tiles[ci].as_bytes().as_ptr().cast::<i8>();
+                    let pair_fuse = (ci & 1) == 0
+                        && ci + 1 < c_chunks
+                        && (g_chunk & 1) == 0
+                        && tile_vec_bits_eq(&w_scales16[ci], &w_scales16[ci + 1])
+                        && (!has_min || tile_vec_bits_eq(&w_mins16[ci], &w_mins16[ci + 1]));
+                    let k_pair = if pair_fuse { 2 } else { 1 };
+                    let a_idx = mt * k_chunks_total + g_chunk;
 
                     #[cfg(all(target_arch = "riscv64", not(miri)))]
-                    // SAFETY: `a_ptr` & `b_ptr` point to 128B (`8x16`) tiles, and caller verified `has_ime()`.
-                    unsafe {
-                        crate::ime::tile_dot_ime(a_ptr, b_ptr, 1, c_i32.as_mut_ptr());
+                    if use_hw_ime {
+                        let a_ptr = a_tiles[a_idx].as_bytes().as_ptr().cast::<i8>();
+                        let b_ptr = b_tiles[ci].as_bytes().as_ptr().cast::<i8>();
+                        // SAFETY: `a_ptr`/`b_ptr` hold `k_pair` contiguous `128B` (`8x16`) tiles
+                        // (`a_idx + 1` in bounds when `pair_fuse`), and `has_ime()` is verified.
+                        unsafe {
+                            crate::ime::tile_dot_ime(a_ptr, b_ptr, k_pair, c_i32.as_mut_ptr());
+                        }
+                    } else {
+                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                        crate::ime::tile_dot_rvv_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
                     }
                     #[cfg(any(not(target_arch = "riscv64"), miri))]
                     {
-                        let a_sl = Aligned128::slice_as_i8(core::slice::from_ref(
-                            &a_tiles[mt * k_chunks_total + g_chunk],
-                        ));
-                        let b_sl = Aligned128::slice_as_i8(core::slice::from_ref(&b_tiles[ci]));
-                        let _ = (a_ptr, b_ptr);
-                        crate::ime::tile_dot_scalar_rows(a_sl, b_sl, 1, active_m, &mut c_i32);
+                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                        crate::ime::tile_dot_scalar_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
                     }
 
                     let b32 = g_chunk / 2;
@@ -1189,8 +1311,12 @@ pub(crate) fn execute_ime_gemm_chunk(
                     let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
                     for i in 0..active_m {
                         let a_sc = x_scales[sc_base + i];
-                        let a_sum16 = if has_min {
-                            x_sums_16[sum16_base + i]
+                        let a_sum = if has_min {
+                            if pair_fuse {
+                                x_sums_16[sum16_base + i] + x_sums_16[sum16_base + TILE_M + i]
+                            } else {
+                                x_sums_16[sum16_base + i]
+                            }
                         } else {
                             0.0
                         };
@@ -1198,17 +1324,18 @@ pub(crate) fn execute_ime_gemm_chunk(
                         for j in 0..r_rem {
                             #[expect(
                                 clippy::cast_precision_loss,
-                                reason = "16-element i8 dot product fits exact f32"
+                                reason = "up to 32-element i8 dot product fits exact f32"
                             )]
                             let dot_f = c_i32[i * TILE_N + j] as f32;
                             out_row[j] += (a_sc * w_scales16[ci][j]) * dot_f
                                 - if has_min {
-                                    w_mins16[ci][j] * a_sum16
+                                    w_mins16[ci][j] * a_sum
                                 } else {
                                     0.0
                                 };
                         }
                     }
+                    ci += k_pair;
                 }
             }
             col += c_elems;
@@ -1216,8 +1343,7 @@ pub(crate) fn execute_ime_gemm_chunk(
 
         for tok in 0..m {
             let src_r = &local_acc[tok * TILE_N..tok * TILE_N + r_rem];
-            let dst_off = tok * chunk_n + row_off;
-            dst[dst_off..dst_off + r_rem].copy_from_slice(src_r);
+            dst.copy_row_slice(tok, row_off, src_r);
         }
         row_off += r_rem;
     }
