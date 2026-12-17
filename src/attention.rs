@@ -753,7 +753,12 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
     let q_stride = local_q_heads * head_dim;
 
     #[cfg(not(miri))]
-    if m == 1 && local_q_heads >= 8 && total_seq_len >= 64 && rayon::current_num_threads() > 1 {
+    if m == 1
+        && local_q_heads >= 8
+        && total_seq_len >= 64
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         gqa_decode_parallel_heads_into(
             out,
             q,
@@ -770,7 +775,11 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
     }
 
     #[cfg(not(miri))]
-    if m >= 4 && m.saturating_mul(local_q_heads) >= 16 && rayon::current_num_threads() > 1 {
+    if m >= 4
+        && m.saturating_mul(local_q_heads) >= 16
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         out.par_chunks_exact_mut(q_stride)
             .enumerate()
             .for_each(|(m_idx, out_tok)| {
@@ -1659,7 +1668,7 @@ pub fn gated_deltanet_step_f32(
     };
 
     #[cfg(not(miri))]
-    if n_heads >= 4 && rayon::current_num_threads() > 1 {
+    if n_heads >= 4 && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
         state
             .par_chunks_exact_mut(head_state_len)
             .zip(out.par_chunks_exact_mut(head_dim))
@@ -2362,8 +2371,24 @@ mod tests {
         assert!(gqa_kv_head_partition(n_kv, n_q, 2, 2).is_none());
     }
 
+    fn run_with_pool_threads<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
+        #[cfg(not(miri))]
+        {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(f)
+        }
+        #[cfg(miri)]
+        {
+            let _ = threads;
+            f()
+        }
+    }
+
     #[test]
-    fn parallel_decode_gqa_and_deltanet_match_single_thread_miri_safe() {
+    fn parallel_decode_gqa_matches_single_thread_miri_safe() {
         let (n_q, n_kv, head_dim, seq_len) = if cfg!(miri) {
             (8, 2, 4, 64)
         } else {
@@ -2374,47 +2399,50 @@ mod tests {
         let k = make_wave3_seq(seq_len * n_kv * head_dim, 5, 17, 8.0, 0.08);
         let v = make_wave3_seq(seq_len * n_kv * head_dim, 7, 13, 6.0, 0.09);
 
-        let mut out_default = vec![0.0_f32; n_q * head_dim];
+        let mut out_par = vec![0.0_f32; n_q * head_dim];
         let mut scratch = vec![0.0_f32; seq_len];
-        gqa_causal_attention_with_scratch_f32(
-            &mut out_default,
-            &q,
-            &k,
-            &v,
-            n_q,
-            n_kv,
-            head_dim,
-            seq_len,
-            scale,
-            &mut scratch,
-        )
-        .unwrap();
+        run_with_pool_threads(4, || {
+            gqa_causal_attention_with_scratch_f32(
+                &mut out_par,
+                &q,
+                &k,
+                &v,
+                n_q,
+                n_kv,
+                head_dim,
+                seq_len,
+                scale,
+                &mut scratch,
+            )
+            .unwrap();
+        });
 
-        let mut out_single_pool = vec![0.0_f32; n_q * head_dim];
+        let mut out_1t = vec![0.0_f32; n_q * head_dim];
+        run_with_pool_threads(1, || {
+            gqa_causal_attention_with_scratch_f32(
+                &mut out_1t,
+                &q,
+                &k,
+                &v,
+                n_q,
+                n_kv,
+                head_dim,
+                seq_len,
+                scale,
+                &mut scratch,
+            )
+            .unwrap();
+        });
         #[cfg(not(miri))]
-        {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                gqa_causal_attention_with_scratch_f32(
-                    &mut out_single_pool,
-                    &q,
-                    &k,
-                    &v,
-                    n_q,
-                    n_kv,
-                    head_dim,
-                    seq_len,
-                    scale,
-                    &mut scratch,
-                )
-                .unwrap();
-            });
-            assert_eq!(out_default, out_single_pool);
+        assert_eq!(out_par, out_1t);
+        #[cfg(miri)]
+        for (a, b) in out_par.iter().zip(out_1t.iter()) {
+            assert!((a - b).abs() < 1e-5, "miri gqa delta: {a} vs {b}");
         }
+    }
 
+    #[test]
+    fn parallel_deltanet_matches_single_thread_miri_safe() {
         let dn_heads = 8;
         let dn_dim = 8;
         let q_dn = make_wave3_seq(dn_heads * dn_dim, 3, 11, 5.0, 0.1);
@@ -2424,43 +2452,43 @@ mod tests {
         let beta = [0.25_f32; 8];
         let mut st_par = vec![0.1_f32; dn_heads * dn_dim * dn_dim];
         let mut out_par = vec![0.0_f32; dn_heads * dn_dim];
-        gated_deltanet_step_f32(
-            &mut st_par,
-            &mut out_par,
-            &q_dn,
-            &k_dn,
-            &v_dn,
-            &decay,
-            &beta,
-            dn_heads,
-            dn_dim,
-        )
-        .unwrap();
+        run_with_pool_threads(4, || {
+            gated_deltanet_step_f32(
+                &mut st_par,
+                &mut out_par,
+                &q_dn,
+                &k_dn,
+                &v_dn,
+                &decay,
+                &beta,
+                dn_heads,
+                dn_dim,
+            )
+            .unwrap();
+        });
 
+        let mut st_1t = vec![0.1_f32; dn_heads * dn_dim * dn_dim];
+        let mut out_1t = vec![0.0_f32; dn_heads * dn_dim];
+        run_with_pool_threads(1, || {
+            gated_deltanet_step_f32(
+                &mut st_1t,
+                &mut out_1t,
+                &q_dn,
+                &k_dn,
+                &v_dn,
+                &decay,
+                &beta,
+                dn_heads,
+                dn_dim,
+            )
+            .unwrap();
+        });
         #[cfg(not(miri))]
-        {
-            let mut st_1t = vec![0.1_f32; dn_heads * dn_dim * dn_dim];
-            let mut out_1t = vec![0.0_f32; dn_heads * dn_dim];
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .unwrap();
-            pool.install(|| {
-                gated_deltanet_step_f32(
-                    &mut st_1t,
-                    &mut out_1t,
-                    &q_dn,
-                    &k_dn,
-                    &v_dn,
-                    &decay,
-                    &beta,
-                    dn_heads,
-                    dn_dim,
-                )
-                .unwrap();
-            });
-            assert_eq!(out_par, out_1t);
-            assert_eq!(st_par, st_1t);
+        assert_eq!(out_par, out_1t);
+        #[cfg(miri)]
+        for (a, b) in out_par.iter().zip(out_1t.iter()) {
+            assert!((a - b).abs() < 1e-5, "miri gqa delta: {a} vs {b}");
         }
+        assert_eq!(st_par, st_1t);
     }
 }

@@ -1789,9 +1789,9 @@ pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     F1: Fn(&[u8], &[X]) -> f32 + Sync,
 {
     #[cfg(not(miri))]
-    {
+    if rows >= 128 && rows.saturating_mul(x_blocks.len()) >= 512 {
         let threads = rayon::current_num_threads().max(1);
-        if threads > 1 && rows >= 128 && rows.saturating_mul(x_blocks.len()) >= 512 {
+        if threads > 1 {
             let chunk_rows = rows.div_ceil(threads * 2).max(64).next_multiple_of(4);
             output[..rows]
                 .par_chunks_mut(chunk_rows)

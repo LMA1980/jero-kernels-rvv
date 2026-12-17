@@ -293,7 +293,7 @@ where
     F: Fn(usize, usize, &mut GemmDst<'_>) -> Result<(), K3Error> + Sync,
 {
     #[cfg(not(miri))]
-    if rayon::current_num_threads() > 1 {
+    if (n > 32 || m.saturating_mul(n) >= 64) && rayon::current_num_threads() > 1 {
         let chunk_sz = adaptive_n_chunk(n);
         if n > chunk_sz || m * n >= 64 {
             if m == 1 {
