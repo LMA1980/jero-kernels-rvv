@@ -649,6 +649,17 @@ fn gqa_prefill_single_query(
 }
 
 #[cfg(not(miri))]
+#[inline]
+fn gqa_max_active_len(config: AttentionMaskConfig, m: usize, total_seq_len: usize) -> usize {
+    let max_pos = config.start_pos.saturating_add(m.saturating_sub(1));
+    let end = max_pos.saturating_add(1).min(total_seq_len);
+    let start = config
+        .sliding_window
+        .map_or(0, |w| max_pos.saturating_add(1).saturating_sub(w));
+    end.saturating_sub(start)
+}
+
+#[cfg(not(miri))]
 #[expect(
     clippy::too_many_arguments,
     reason = "head-parallel single-token GQA decode dispatcher"
@@ -680,13 +691,7 @@ fn gqa_decode_parallel_heads_into(
             let kv_head_offset = kv_h * head_dim;
             let q_slice = &q[global_q_h * head_dim..][..head_dim];
             let mut stack_scores = [0.0_f32; 2048];
-            let mut heap_scores = Vec::new();
-            let scores: &mut [f32] = if active_len <= stack_scores.len() {
-                &mut stack_scores[..active_len]
-            } else {
-                heap_scores.resize(active_len, 0.0_f32);
-                &mut heap_scores[..active_len]
-            };
+            let scores = &mut stack_scores[..active_len];
             gqa_attend_head_into(
                 out_slice,
                 q_slice,
@@ -753,9 +758,13 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
     let q_stride = local_q_heads * head_dim;
 
     #[cfg(not(miri))]
+    let max_active_len = gqa_max_active_len(config, m, total_seq_len);
+
+    #[cfg(not(miri))]
     if m == 1
         && local_q_heads >= 8
         && total_seq_len >= 64
+        && max_active_len <= 2048
         && rayon::current_thread_index().is_some()
         && rayon::current_num_threads() > 1
     {
@@ -777,6 +786,7 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
     #[cfg(not(miri))]
     if m >= 4
         && m.saturating_mul(local_q_heads) >= 16
+        && max_active_len <= 2048
         && rayon::current_thread_index().is_some()
         && rayon::current_num_threads() > 1
     {
@@ -790,13 +800,7 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
                     .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
                 let active_len = valid_end.saturating_sub(valid_start);
                 let mut stack_scores = [0.0_f32; 2048];
-                let mut heap_scores = Vec::new();
-                let score_buf: &mut [f32] = if active_len <= stack_scores.len() {
-                    &mut stack_scores[..active_len]
-                } else {
-                    heap_scores.resize(active_len, 0.0_f32);
-                    &mut heap_scores[..active_len]
-                };
+                let score_buf = &mut stack_scores[..active_len];
                 gqa_prefill_single_query(
                     out_tok,
                     q,

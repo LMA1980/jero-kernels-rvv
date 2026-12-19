@@ -101,7 +101,9 @@ impl PreQuantizedInput {
         m: usize,
         k: usize,
     ) -> Result<&[BlockQ8K], K3Error> {
-        if self.has_q8k && self.m == m && self.k == k {
+        if self.m != m || self.k != k {
+            self.begin_batch(m, k);
+        } else if self.has_q8k {
             return Ok(&self.q8k);
         }
         validate_batch_dims("PreQuantizedInput::prepare_q8k", inputs.len(), m, k, 256)?;
@@ -112,8 +114,6 @@ impl PreQuantizedInput {
             let q_row = &mut self.q8k[tok * b_per_row..(tok + 1) * b_per_row];
             quantize_row_q8_k(x_row, q_row)?;
         }
-        self.m = m;
-        self.k = k;
         self.has_q8k = true;
         Ok(&self.q8k)
     }
@@ -129,7 +129,9 @@ impl PreQuantizedInput {
         m: usize,
         k: usize,
     ) -> Result<&[BlockQ8_0], K3Error> {
-        if self.has_q8_0 && self.m == m && self.k == k {
+        if self.m != m || self.k != k {
+            self.begin_batch(m, k);
+        } else if self.has_q8_0 {
             return Ok(&self.q8_0);
         }
         validate_batch_dims("PreQuantizedInput::prepare_q8_0", inputs.len(), m, k, 32)?;
@@ -140,8 +142,6 @@ impl PreQuantizedInput {
             let q_row = &mut self.q8_0[tok * b_per_row..(tok + 1) * b_per_row];
             quantize_row_q8_0(x_row, q_row)?;
         }
-        self.m = m;
-        self.k = k;
         self.has_q8_0 = true;
         Ok(&self.q8_0)
     }
@@ -153,12 +153,12 @@ impl PreQuantizedInput {
         m: usize,
         k: usize,
     ) -> Result<&QuantizedActQ8, K3Error> {
-        if self.has_act_ime && self.m == m && self.k == k {
+        if self.m != m || self.k != k {
+            self.begin_batch(m, k);
+        } else if self.has_act_ime {
             return Ok(&self.act_ime);
         }
         self.act_ime.quantize_into(inputs, m, k)?;
-        self.m = m;
-        self.k = k;
         self.has_act_ime = true;
         Ok(&self.act_ime)
     }
@@ -224,9 +224,22 @@ fn adaptive_n_chunk(n: usize) -> usize {
 }
 
 #[cfg(not(miri))]
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct SendMutF32Ptr(*mut f32);
+
+// SAFETY: `dispatch_adaptive_n_chunks` assigns strictly disjoint `[n_start..n_start + n_len]`
+// column ranges per Rayon worker within `[0..m, 0..n]`, so concurrent writes never alias.
+#[cfg(not(miri))]
+unsafe impl Send for SendMutF32Ptr {}
+// SAFETY: Same disjoint-column invariant as `Send` above.
+#[cfg(not(miri))]
+unsafe impl Sync for SendMutF32Ptr {}
+
+#[cfg(not(miri))]
 #[derive(Clone, Copy)]
 struct DisjointColOut {
-    ptr: usize,
+    ptr: SendMutF32Ptr,
     m: usize,
     n: usize,
 }
@@ -262,7 +275,11 @@ impl GemmDst<'_> {
                 stride,
                 m,
             } => {
-                debug_assert!(tok < *m && col_off + src.len() <= *n_len);
+                assert!(
+                    tok < *m && *n_start + *n_len <= *stride && col_off + src.len() <= *n_len,
+                    "GemmDst::DisjointCol write out of bounds: tok={tok}/{m}, n_start={n_start}, col_off={col_off}, len={}, n_len={n_len}, stride={stride}",
+                    src.len()
+                );
                 // SAFETY: `dispatch_adaptive_n_chunks` assigns disjoint `[n_start..n_start + n_len]`
                 // column ranges per Rayon worker within `[0..m, 0..stride]`, so writes do not alias.
                 unsafe {
@@ -311,7 +328,7 @@ where
             }
             let n_chunks = n.div_ceil(chunk_sz);
             let out_desc = DisjointColOut {
-                ptr: output.as_mut_ptr() as usize,
+                ptr: SendMutF32Ptr(output.as_mut_ptr()),
                 m,
                 n,
             };
@@ -319,8 +336,9 @@ where
                 let d = out_desc;
                 let n_start = c_idx * chunk_sz;
                 let chunk_n = (d.n - n_start).min(chunk_sz);
+                assert!(n_start + chunk_n <= d.n);
                 let mut dst = GemmDst::DisjointCol {
-                    base: d.ptr as *mut f32,
+                    base: d.ptr.0,
                     n_start,
                     n_len: chunk_n,
                     stride: d.n,
@@ -392,21 +410,55 @@ pub fn matmul_prequant_q8_parallel(
             QuantType::F16 => vec_dot_f16(output, weights, inputs),
             QuantType::BF16 => vec_dot_bf16(output, weights, inputs),
             QuantType::F32 => {
+                const K_TILE: usize = 256;
                 let raw = weights.as_bytes();
                 let stride = k * 4;
-                let mut w_row = vec![0.0_f32; k];
-                for (r, out_slot) in output.iter_mut().enumerate().take(n) {
-                    dequantize_packed_row_bytes(
-                        weights.name(),
-                        QuantType::F32,
-                        &raw[r * stride..(r + 1) * stride],
-                        k,
-                        1.0,
-                        &mut w_row,
-                    )?;
-                    *out_slot = dot_f32_dispatch(&w_row, inputs);
-                }
-                return Ok(());
+                dispatch_adaptive_n_chunks(output, 1, n, |n_start, chunk_n, dst| {
+                    let mut w_tile = [[0.0_f32; K_TILE]; 4];
+                    let mut row_idx = 0_usize;
+                    while row_idx < chunk_n {
+                        let r_rem = (chunk_n - row_idx).min(4);
+                        let mut acc = [0.0_f32; 4];
+                        let mut col = 0_usize;
+                        while col < k {
+                            let c_len = (k - col).min(K_TILE);
+                            let c_bytes = c_len * 4;
+                            let c_off = col * 4;
+                            for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
+                                let row_off = (n_start + row_idx + j) * stride + c_off;
+                                dequantize_packed_row_bytes(
+                                    weights.name(),
+                                    QuantType::F32,
+                                    &raw[row_off..row_off + c_bytes],
+                                    c_len,
+                                    1.0,
+                                    &mut w_slot[..c_len],
+                                )?;
+                            }
+                            let x_slice = &inputs[col..col + c_len];
+                            if r_rem == 4 {
+                                let dots = dot_f32_4row_dispatch(
+                                    &w_tile[0][..c_len],
+                                    &w_tile[1][..c_len],
+                                    &w_tile[2][..c_len],
+                                    &w_tile[3][..c_len],
+                                    x_slice,
+                                );
+                                for j in 0..4 {
+                                    acc[j] += dots[j];
+                                }
+                            } else {
+                                for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
+                                    acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
+                                }
+                            }
+                            col += c_len;
+                        }
+                        dst.copy_row_slice(0, row_idx, &acc[..r_rem]);
+                        row_idx += r_rem;
+                    }
+                    Ok(())
+                })
             }
             QuantType::I2_S => {
                 let q = prequant.prepare_q8_0(inputs, 1, k)?;
@@ -517,8 +569,7 @@ pub fn matmul_prequant_q8_parallel(
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
-        let use_hw_ime = crate::ime::has_ime();
-        if ((use_hw_ime && m >= 2) || m >= 4) && quant_uses_q8k(quant).is_some() {
+        if (m >= 4 || (m >= 2 && crate::ime::has_ime())) && quant_uses_q8k(quant).is_some() {
             let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
             return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
                 execute_ime_gemm_chunk_dst(
@@ -530,7 +581,6 @@ pub fn matmul_prequant_q8_parallel(
                     chunk_n,
                     act_ime,
                     dst,
-                    use_hw_ime,
                 );
                 Ok(())
             });
@@ -1187,7 +1237,6 @@ pub(crate) fn execute_ime_gemm_chunk(
         buf: dst,
         stride: chunk_n,
     };
-    let use_hw_ime = cfg!(all(target_arch = "riscv64", not(miri))) && crate::ime::has_ime();
     execute_ime_gemm_chunk_dst(
         quant,
         raw_bytes,
@@ -1197,7 +1246,6 @@ pub(crate) fn execute_ime_gemm_chunk(
         chunk_n,
         act_ime,
         &mut slice_dst,
-        use_hw_ime,
     );
 }
 
@@ -1215,13 +1263,6 @@ fn tile_vec_bits_eq(a: &[f32; TILE_N], b: &[f32; TILE_N]) -> bool {
     clippy::too_many_lines,
     reason = "executes 8x16 paired RVV/IME tiles writing directly into disjoint column strips"
 )]
-#[cfg_attr(
-    any(not(target_arch = "riscv64"), miri),
-    expect(
-        unused_variables,
-        reason = "use_hw_ime applies on riscv64 non-miri targets"
-    )
-)]
 fn execute_ime_gemm_chunk_dst(
     quant: QuantType,
     raw_bytes: &[u8],
@@ -1231,7 +1272,6 @@ fn execute_ime_gemm_chunk_dst(
     chunk_n: usize,
     act_ime: &QuantizedActQ8,
     dst: &mut GemmDst<'_>,
-    use_hw_ime: bool,
 ) {
     let m = act_ime.m();
     let k = act_ime.k();
@@ -1286,13 +1326,19 @@ fn execute_ime_gemm_chunk_dst(
                     let a_idx = mt * k_chunks_total + g_chunk;
 
                     #[cfg(all(target_arch = "riscv64", not(miri)))]
-                    if use_hw_ime {
-                        let a_ptr = a_tiles[a_idx].as_bytes().as_ptr().cast::<i8>();
-                        let b_ptr = b_tiles[ci].as_bytes().as_ptr().cast::<i8>();
-                        // SAFETY: `a_ptr`/`b_ptr` hold `k_pair` contiguous `128B` (`8x16`) tiles
-                        // (`a_idx + 1` in bounds when `pair_fuse`), and `has_ime()` is verified.
+                    if crate::ime::has_ime() {
+                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                        // SAFETY: `a_sl`/`b_sl` hold `k_pair` contiguous `128B` (`8x16`) tiles
+                        // with full `k_pair * 128` slice provenance, and `has_ime()` is verified on
+                        // this executing worker thread immediately prior to `smt.vmadot`.
                         unsafe {
-                            crate::ime::tile_dot_ime(a_ptr, b_ptr, k_pair, c_i32.as_mut_ptr());
+                            crate::ime::tile_dot_ime(
+                                a_sl.as_ptr(),
+                                b_sl.as_ptr(),
+                                k_pair,
+                                c_i32.as_mut_ptr(),
+                            );
                         }
                     } else {
                         let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
@@ -1485,5 +1531,32 @@ mod tests {
         matmul_prequant_q8_parallel(&mut d_a, &tv, &x[..k], &mut cache, 1).unwrap();
         matmul_quant_parallel(&mut d_b, &tv, &x[..k], 1).unwrap();
         assert_eq!(d_a, d_b);
+    }
+
+    #[test]
+    fn test_prequantized_input_invalidates_sibling_flags_on_shape_change() {
+        let k_small = 256_usize;
+        let k_large = 512_usize;
+        let x_small: Vec<f32> = (0..2 * k_small)
+            .map(|i| (f32::from(u8::try_from(i % 19).unwrap_or(0)) - 9.0) * 0.04)
+            .collect();
+        let x_large: Vec<f32> = (0..2 * k_large)
+            .map(|i| (f32::from(u8::try_from(i % 29).unwrap_or(0)) - 14.0) * 0.03)
+            .collect();
+
+        let mut cache = PreQuantizedInput::new();
+        let q8_0_small_len = cache.prepare_q8_0(&x_small, 2, k_small).unwrap().len();
+        assert_eq!(q8_0_small_len, 2 * (k_small / 32));
+        assert!(cache.has_q8_0);
+
+        // Changing (m, k) via prepare_q8k without explicit begin_batch must clear has_q8_0.
+        let q8k_large_len = cache.prepare_q8k(&x_large, 2, k_large).unwrap().len();
+        assert_eq!(q8k_large_len, 2 * (k_large / 256));
+        assert!(cache.has_q8k);
+        assert!(!cache.has_q8_0);
+
+        // Subsequent prepare_q8_0 must recompute for k_large instead of returning stale k_small data.
+        let q8_0_large_len = cache.prepare_q8_0(&x_large, 2, k_large).unwrap().len();
+        assert_eq!(q8_0_large_len, 2 * (k_large / 32));
     }
 }
