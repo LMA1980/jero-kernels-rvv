@@ -29,6 +29,20 @@ use crate::quant::{
 };
 use crate::{Q4_K_M_BLOCK_BYTES, Q4_K_M_BLOCK_ELEMENTS, validate_q4_k_m_dimensions};
 
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn f16_to_f32_fast(bits: u16) -> f32 {
+    let b = u32::from(bits);
+    let exp = (b >> 10) & 0x1f;
+    if exp.wrapping_sub(1) < 30 {
+        let sign = (b & 0x8000) << 16;
+        let mant = b & 0x03ff;
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    } else {
+        f16_to_f32_finite(bits)
+    }
+}
+
 /// Number of scalar elements in a single `BlockQ8K` activation super-block.
 pub const Q8_K_BLOCK_ELEMENTS: usize = 256;
 
@@ -1425,151 +1439,67 @@ pub(crate) fn dot_q4_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "batched Q4_0 4-row deferred-reduction RVV kernel keeps v24..v31 live across 8 blocks"
-)]
-fn accum_q4_0_batch_4x_v256(
-    pw: &[*const u8; 4],
-    px_ptrs: &[*const i8],
-    scales: &[[f32; 4]],
-    w_stride: usize,
-    b_start: usize,
-    acc_v: &mut [[f32; 16]; 4],
-) {
-    let cnt = px_ptrs.len();
-    if cnt == 0 {
-        return;
-    }
-    // SAFETY: Caller guarantees `vlenb >= 32`, `cnt <= scales.len()`, each `pw[r]` has readable
-    // `Q4_0` nibble payloads at `b_start * w_stride + i * w_stride`, and each `px_ptrs[i]` holds
-    // 32 readable `i8` bytes. `vl = 16` at `e8,m1` -> `e16,m1` -> `e32,m2` fits in `vlenb >= 32`.
-    // Accumulators `v24..v31` remain live across all `cnt` blocks with zero horizontal reductions.
+fn dot_q4_0_q8_0_block_4x_v256(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px_qs: *const i8,
+) -> [i32; 4] {
+    let (o0, o1, o2, o3): (i32, i32, i32, i32);
+    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw*` holds 16 readable `Q4_0` bytes, and
+    // `px_qs` holds 32 readable `i8` bytes. Grouped `e8,m1 -> e16,m2 -> e32,m1` issues only
+    // 3 `vsetivli` switches per 128 MACs with zero `e32,m4` ops or stack traffic.
     unsafe {
-        let p_px = px_ptrs.as_ptr();
-        let p_sc = scales.as_ptr();
-        let rem = cnt;
-        let pw0 = pw[0].add(b_start * w_stride);
-        let pw1 = pw[1].add(b_start * w_stride);
-        let pw2 = pw[2].add(b_start * w_stride);
-        let pw3 = pw[3].add(b_start * w_stride);
-        let cur_w0 = pw0;
-        let cur_w1 = pw1;
-        let cur_w2 = pw2;
-        let cur_w3 = pw3;
         core::arch::asm!(
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vle32.v v24, ({pa0})",
-            "vle32.v v26, ({pa1})",
-            "vle32.v v28, ({pa2})",
-            "vle32.v v30, ({pa3})",
-            "2:",
-            "ld t0, 0({ppx})",
-            "addi t1, t0, 16",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v16, (t0)",
-            "vle8.v v17, (t1)",
-            // Row 0
-            "vle8.v v5, ({w0})",
-            "vand.vi v6, v5, 15",
-            "vadd.vi v6, v6, -8",
-            "vsrl.vi v7, v5, 4",
-            "vadd.vi v7, v7, -8",
-            "vwmul.vv v18, v6, v16",
-            "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18",
-            "vfcvt.f.x.v v20, v20",
-            "flw ft0, 0({psc})",
-            "vfmacc.vf v24, ft0, v20",
-            // Row 1
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w1})",
-            "vand.vi v6, v5, 15",
-            "vadd.vi v6, v6, -8",
-            "vsrl.vi v7, v5, 4",
-            "vadd.vi v7, v7, -8",
-            "vwmul.vv v18, v6, v16",
-            "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18",
-            "vfcvt.f.x.v v20, v20",
-            "flw ft0, 4({psc})",
-            "vfmacc.vf v26, ft0, v20",
-            // Row 2
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w2})",
-            "vand.vi v6, v5, 15",
-            "vadd.vi v6, v6, -8",
-            "vsrl.vi v7, v5, 4",
-            "vadd.vi v7, v7, -8",
-            "vwmul.vv v18, v6, v16",
-            "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18",
-            "vfcvt.f.x.v v20, v20",
-            "flw ft0, 8({psc})",
-            "vfmacc.vf v28, ft0, v20",
-            // Row 3
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w3})",
-            "vand.vi v6, v5, 15",
-            "vadd.vi v6, v6, -8",
-            "vsrl.vi v7, v5, 4",
-            "vadd.vi v7, v7, -8",
-            "vwmul.vv v18, v6, v16",
-            "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18",
-            "vfcvt.f.x.v v20, v20",
-            "flw ft0, 12({psc})",
-            "vfmacc.vf v30, ft0, v20",
-            "addi {w0}, {w0}, 18",
-            "addi {w1}, {w1}, 18",
-            "addi {w2}, {w2}, 18",
-            "addi {w3}, {w3}, 18",
-            "addi {ppx}, {ppx}, 8",
-            "addi {psc}, {psc}, 16",
-            "addi {rem}, {rem}, -1",
-            "bnez {rem}, 2b",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vse32.v v24, ({pa0})",
-            "vse32.v v26, ({pa1})",
-            "vse32.v v28, ({pa2})",
-            "vse32.v v30, ({pa3})",
-            w0 = inout(reg) cur_w0 => _,
-            w1 = inout(reg) cur_w1 => _,
-            w2 = inout(reg) cur_w2 => _,
-            w3 = inout(reg) cur_w3 => _,
-            ppx = inout(reg) p_px => _,
-            psc = inout(reg) p_sc => _,
-            rem = inout(reg) rem => _,
-            pa0 = in(reg) acc_v[0].as_mut_ptr(),
-            pa1 = in(reg) acc_v[1].as_mut_ptr(),
-            pa2 = in(reg) acc_v[2].as_mut_ptr(),
-            pa3 = in(reg) acc_v[3].as_mut_ptr(),
+            "addi t0, {px}, 16",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
+            "vle8.v v4, ({pw0})",
+            "vle8.v v5, ({pw1})",
+            "vle8.v v6, ({pw2})",
+            "vle8.v v7, ({pw3})",
+            "vand.vi v8, v4, 15", "vadd.vi v8, v8, -8", "vwmul.vv v20, v8, v16",
+            "vsrl.vi v8, v4, 4",  "vadd.vi v8, v8, -8", "vwmacc.vv v20, v8, v17",
+            "vand.vi v9, v5, 15", "vadd.vi v9, v9, -8", "vwmul.vv v22, v9, v16",
+            "vsrl.vi v9, v5, 4",  "vadd.vi v9, v9, -8", "vwmacc.vv v22, v9, v17",
+            "vand.vi v10, v6, 15", "vadd.vi v10, v10, -8", "vwmul.vv v24, v10, v16",
+            "vsrl.vi v10, v6, 4",  "vadd.vi v10, v10, -8", "vwmacc.vv v24, v10, v17",
+            "vand.vi v11, v7, 15", "vadd.vi v11, v11, -8", "vwmul.vv v26, v11, v16",
+            "vsrl.vi v11, v7, 4",  "vadd.vi v11, v11, -8", "vwmacc.vv v26, v11, v17",
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {o0}, v1",
+            "vmv.x.s {o1}, v2",
+            "vmv.x.s {o2}, v3",
+            "vmv.x.s {o3}, v8",
+            pw0 = in(reg) pw0,
+            pw1 = in(reg) pw1,
+            pw2 = in(reg) pw2,
+            pw3 = in(reg) pw3,
+            px = in(reg) px_qs,
+            o0 = lateout(reg) o0,
+            o1 = lateout(reg) o1,
+            o2 = lateout(reg) o2,
+            o3 = lateout(reg) o3,
             out("t0") _,
-            out("t1") _,
-            out("ft0") _,
-            out("v5") _,
-            out("v6") _,
-            out("v7") _,
-            out("v16") _,
-            out("v17") _,
-            out("v18") _,
-            out("v20") _,
-            out("v21") _,
-            out("v24") _,
-            out("v25") _,
-            out("v26") _,
-            out("v27") _,
-            out("v28") _,
-            out("v29") _,
-            out("v30") _,
-            out("v31") _,
-            options(nostack),
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v16") _, out("v17") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack, readonly),
         );
     }
+    [o0, o1, o2, o3]
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -1581,59 +1511,33 @@ fn dot_q4_0_q8_0_4row_v256(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
-    const K_BATCH: usize = 8;
-    let mut acc_v = [[0.0_f32; 16]; 4];
-    let mut px_ptrs = [core::ptr::null::<i8>(); K_BATCH];
-    let mut scales = [[0.0_f32; 4]; K_BATCH];
-    let pw = [
-        r0[2..].as_ptr(),
-        r1[2..].as_ptr(),
-        r2[2..].as_ptr(),
-        r3[2..].as_ptr(),
-    ];
-    let n_blks = x_blocks.len();
-    let mut base = 0_usize;
-    while base < n_blks {
-        let len = (n_blks - base).min(K_BATCH);
-        for i in 0..len {
-            let xb = &x_blocks[base + i];
-            px_ptrs[i] = xb.qs.as_ptr();
-            if xb.d == 0.0 {
-                scales[i] = [0.0; 4];
-            } else {
-                let off = (base + i) * Q4_0_BLOCK_BYTES;
-                scales[i] = [
-                    f16_to_f32_finite(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d,
-                ];
-            }
+    let mut acc = [0.0_f32; 4];
+    for (idx, xb) in x_blocks.iter().enumerate() {
+        if xb.d == 0.0 {
+            continue;
         }
-        accum_q4_0_batch_4x_v256(
-            &pw,
-            &px_ptrs[..len],
-            &scales[..len],
-            Q4_0_BLOCK_BYTES,
-            base,
-            &mut acc_v,
+        let off = idx * Q4_0_BLOCK_BYTES;
+        let dots = dot_q4_0_q8_0_block_4x_v256(
+            r0[off + 2..].as_ptr(),
+            r1[off + 2..].as_ptr(),
+            r2[off + 2..].as_ptr(),
+            r3[off + 2..].as_ptr(),
+            xb.qs.as_ptr(),
         );
-        base += len;
+        acc[0] += i32_to_f32(dots[0])
+            * (f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d);
+        acc[1] += i32_to_f32(dots[1])
+            * (f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d);
+        acc[2] += i32_to_f32(dots[2])
+            * (f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d);
+        acc[3] += i32_to_f32(dots[3])
+            * (f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d);
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    acc
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
-    clippy::too_many_lines,
-    reason = "1-row x 8-token Q4_0 RVV kernel pins unpacked weights in v6..v7 across 8 tokens"
-)]
 pub(crate) fn dot_q4_0_q8_0_1row_8tok(
     w_row: &[u8],
     x_all: &[BlockQ8_0],
@@ -1648,88 +1552,86 @@ pub(crate) fn dot_q4_0_q8_0_1row_8tok(
         }
         return out;
     }
-    let mut acc_v = [[0.0_f32; 16]; 8];
+    let mut acc = [0.0_f32; 8];
     let mut px_ptrs = [core::ptr::null::<i8>(); 8];
-    let mut sc = [0.0_f32; 8];
+    let mut dots = [0_i32; 8];
     for b_idx in 0..b_per_row {
         let off = b_idx * Q4_0_BLOCK_BYTES;
-        let dw = f16_to_f32_finite(u16::from_le_bytes([w_row[off], w_row[off + 1]]));
+        let dw = f16_to_f32_fast(u16::from_le_bytes([w_row[off], w_row[off + 1]]));
         if dw == 0.0 {
             continue;
         }
-        for t in 0..8 {
-            let xb = &x_all[(m_start + t) * b_per_row + b_idx];
-            px_ptrs[t] = xb.qs.as_ptr();
-            sc[t] = dw * xb.d;
+        for (t, slot) in px_ptrs.iter_mut().enumerate() {
+            *slot = x_all[(m_start + t) * b_per_row + b_idx].qs.as_ptr();
         }
         // SAFETY: `vlenb >= 32`, `w_row[off + 2..off + 18]` holds 16 readable bytes, and each
         // `px_ptrs[t]` carries full provenance for its 32-byte `BlockQ8_0::qs` slice.
-        // Unpacked weight nibbles stay in `v6`/`v7` across all 8 tokens.
+        // Grouped `e8,m1 -> e16,m2 -> e32,m1` eliminates all `e32,m4` ops and stack accumulators.
         unsafe {
-            let pw_qs = w_row.as_ptr().add(off + 2);
-            let p_px = px_ptrs.as_ptr();
-            let p_sc = sc.as_ptr();
-            let p_acc = acc_v[0].as_mut_ptr();
-            let t_rem = 8_usize;
             core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
                 "vsetivli zero, 16, e8, m1, ta, ma",
                 "vle8.v v5, ({pw})",
-                "vand.vi v6, v5, 15",
-                "vadd.vi v6, v6, -8",
-                "vsrl.vi v7, v5, 4",
-                "vadd.vi v7, v7, -8",
-                "2:",
-                "ld t0, 0({ppx})",
-                "addi t1, t0, 16",
+                "vand.vi v18, v5, 15", "vadd.vi v18, v18, -8",
+                "vsrl.vi v19, v5, 4",  "vadd.vi v19, v19, -8",
+                // Tokens 0..4
+                "ld t0, 0({ppx})",  "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v20, v18, v4", "vwmacc.vv v20, v19, v5",
+                "ld t0, 8({ppx})",  "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v22, v18, v4", "vwmacc.vv v22, v19, v5",
+                "ld t0, 16({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v24, v18, v4", "vwmacc.vv v24, v19, v5",
+                "ld t0, 24({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v26, v18, v4", "vwmacc.vv v26, v19, v5",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0",
+                "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0",
+                "vwredsum.vs v8, v26, v0",
+                // Tokens 4..8
                 "vsetivli zero, 16, e8, m1, ta, ma",
-                "vle8.v v8, (t0)",
-                "vle8.v v9, (t1)",
-                "vwmul.vv v10, v6, v8",
-                "vwmacc.vv v10, v7, v9",
-                "vsetivli zero, 16, e32, m2, ta, ma",
-                "vle32.v v16, ({pa})",
-                "vsext.vf2 v12, v10",
-                "vfcvt.f.x.v v12, v12",
-                "flw ft0, 0({psc})",
-                "vfmacc.vf v16, ft0, v12",
-                "vse32.v v16, ({pa})",
-                "addi {ppx}, {ppx}, 8",
-                "addi {psc}, {psc}, 4",
-                "addi {pa}, {pa}, 64",
-                "addi {rem}, {rem}, -1",
-                "bnez {rem}, 2b",
-                pw = in(reg) pw_qs,
-                ppx = inout(reg) p_px => _,
-                psc = inout(reg) p_sc => _,
-                pa = inout(reg) p_acc => _,
-                rem = inout(reg) t_rem => _,
-                out("t0") _,
-                out("t1") _,
-                out("ft0") _,
-                out("v5") _,
-                out("v6") _,
-                out("v7") _,
-                out("v8") _,
-                out("v9") _,
-                out("v10") _,
-                out("v12") _,
-                out("v13") _,
-                out("v16") _,
-                out("v17") _,
+                "ld t0, 32({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v20, v18, v4", "vwmacc.vv v20, v19, v5",
+                "ld t0, 40({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v22, v18, v4", "vwmacc.vv v22, v19, v5",
+                "ld t0, 48({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v24, v18, v4", "vwmacc.vv v24, v19, v5",
+                "ld t0, 56({ppx})", "addi t1, t0, 16", "vle8.v v4, (t0)", "vle8.v v5, (t1)",
+                "vwmul.vv v26, v18, v4", "vwmacc.vv v26, v19, v5",
+                "vsetivli zero, 16, e16, m2, ta, ma",
+                "vwredsum.vs v9,  v20, v0",
+                "vwredsum.vs v10, v22, v0",
+                "vwredsum.vs v11, v24, v0",
+                "vwredsum.vs v12, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1",  "sw t0, 0({po})",
+                "vmv.x.s t0, v2",  "sw t0, 4({po})",
+                "vmv.x.s t0, v3",  "sw t0, 8({po})",
+                "vmv.x.s t0, v8",  "sw t0, 12({po})",
+                "vmv.x.s t0, v9",  "sw t0, 16({po})",
+                "vmv.x.s t0, v10", "sw t0, 20({po})",
+                "vmv.x.s t0, v11", "sw t0, 24({po})",
+                "vmv.x.s t0, v12", "sw t0, 28({po})",
+                pw = in(reg) w_row[off + 2..].as_ptr(),
+                ppx = in(reg) px_ptrs.as_ptr(),
+                po = in(reg) dots.as_mut_ptr(),
+                out("t0") _, out("t1") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
+                out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
                 options(nostack),
             );
         }
+        for (t, &d_i32) in dots.iter().enumerate() {
+            let xd = x_all[(m_start + t) * b_per_row + b_idx].d;
+            acc[t] += i32_to_f32(d_i32) * (dw * xd);
+        }
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-        acc_v[4].iter().sum(),
-        acc_v[5].iter().sum(),
-        acc_v[6].iter().sum(),
-        acc_v[7].iter().sum(),
-    ]
+    acc
 }
 
 #[inline]
@@ -1810,147 +1712,97 @@ pub(crate) fn dot_q5_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
-    clippy::too_many_lines,
-    reason = "batched Q5_0 4-row deferred-reduction RVV kernel keeps v24..v31 live across 8 blocks"
-)]
-fn accum_q5_0_batch_4x_v256(
-    pw: &[*const u8; 4],
-    px_ptrs: &[*const i8],
-    scales: &[[f32; 4]],
-    b_start: usize,
-    acc_v: &mut [[f32; 16]; 4],
-) {
-    let cnt = px_ptrs.len();
-    if cnt == 0 {
-        return;
-    }
+fn dot_q5_0_q8_0_block_4x_v256(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px_qs: *const i8,
+) -> [i32; 4] {
+    let (o0, o1, o2, o3): (i32, i32, i32, i32);
     let c16 = 16_usize;
-    // SAFETY: Caller guarantees `vlenb >= 32`, `cnt <= scales.len()`, each `pw[r]` holds `Q5_0`
-    // blocks (`22` bytes/block: `qh` at `+2`, `qs` at `+6`), and each `px_ptrs[i]` holds 32 `i8`s.
+    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw*` holds 22 readable `Q5_0` bytes, and
+    // `px_qs` holds 32 readable `i8` bytes.
     unsafe {
-        let p_px = px_ptrs.as_ptr();
-        let p_sc = scales.as_ptr();
-        let rem = cnt;
-        let cur_w0 = pw[0].add(b_start * Q5_0_BLOCK_BYTES);
-        let cur_w1 = pw[1].add(b_start * Q5_0_BLOCK_BYTES);
-        let cur_w2 = pw[2].add(b_start * Q5_0_BLOCK_BYTES);
-        let cur_w3 = pw[3].add(b_start * Q5_0_BLOCK_BYTES);
         core::arch::asm!(
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vle32.v v24, ({pa0})",
-            "vle32.v v26, ({pa1})",
-            "vle32.v v28, ({pa2})",
-            "vle32.v v30, ({pa3})",
-            "2:",
-            "ld t0, 0({ppx})",
-            "addi t1, t0, 16",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v16, (t0)",
-            "vle8.v v17, (t1)",
-            // Row 0
-            "addi t0, {w0}, 6", "vle8.v v5, (t0)",
+            "addi t0, {px}, 16",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
+            // Row 0 -> v20:v21
+            "addi t0, {pw0}, 6", "vle8.v v5, (t0)",
             "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "addi t0, {w0}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw0}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v6, v6, {c16}, v0.t",
-            "addi t0, {w0}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw0}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v7, v7, {c16}, v0.t",
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vadd.vi v6, v6, -16", "vadd.vi v7, v7, -16",
-            "vwmul.vv v18, v6, v16", "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 0({psc})", "vfmacc.vf v24, ft0, v20",
-            // Row 1
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {w1}, 6", "vle8.v v5, (t0)",
+            "vwmul.vv v20, v6, v16", "vwmacc.vv v20, v7, v17",
+            // Row 1 -> v22:v23
+            "addi t0, {pw1}, 6", "vle8.v v5, (t0)",
             "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "addi t0, {w1}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw1}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v6, v6, {c16}, v0.t",
-            "addi t0, {w1}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw1}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v7, v7, {c16}, v0.t",
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vadd.vi v6, v6, -16", "vadd.vi v7, v7, -16",
-            "vwmul.vv v18, v6, v16", "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 4({psc})", "vfmacc.vf v26, ft0, v20",
-            // Row 2
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {w2}, 6", "vle8.v v5, (t0)",
+            "vwmul.vv v22, v6, v16", "vwmacc.vv v22, v7, v17",
+            // Row 2 -> v24:v25
+            "addi t0, {pw2}, 6", "vle8.v v5, (t0)",
             "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "addi t0, {w2}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw2}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v6, v6, {c16}, v0.t",
-            "addi t0, {w2}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw2}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v7, v7, {c16}, v0.t",
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vadd.vi v6, v6, -16", "vadd.vi v7, v7, -16",
-            "vwmul.vv v18, v6, v16", "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 8({psc})", "vfmacc.vf v28, ft0, v20",
-            // Row 3
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "addi t0, {w3}, 6", "vle8.v v5, (t0)",
+            "vwmul.vv v24, v6, v16", "vwmacc.vv v24, v7, v17",
+            // Row 3 -> v26:v27
+            "addi t0, {pw3}, 6", "vle8.v v5, (t0)",
             "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "addi t0, {w3}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw3}, 2", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v6, v6, {c16}, v0.t",
-            "addi t0, {w3}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
+            "addi t0, {pw3}, 4", "vsetivli zero, 2, e8, m1, ta, ma", "vle8.v v0, (t0)",
             "vsetivli zero, 16, e8, m1, tu, mu", "vor.vx v7, v7, {c16}, v0.t",
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vadd.vi v6, v6, -16", "vadd.vi v7, v7, -16",
-            "vwmul.vv v18, v6, v16", "vwmacc.vv v18, v7, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 12({psc})", "vfmacc.vf v30, ft0, v20",
-            "addi {w0}, {w0}, 22",
-            "addi {w1}, {w1}, 22",
-            "addi {w2}, {w2}, 22",
-            "addi {w3}, {w3}, 22",
-            "addi {ppx}, {ppx}, 8",
-            "addi {psc}, {psc}, 16",
-            "addi {rem}, {rem}, -1",
-            "bnez {rem}, 2b",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vse32.v v24, ({pa0})",
-            "vse32.v v26, ({pa1})",
-            "vse32.v v28, ({pa2})",
-            "vse32.v v30, ({pa3})",
-            w0 = inout(reg) cur_w0 => _,
-            w1 = inout(reg) cur_w1 => _,
-            w2 = inout(reg) cur_w2 => _,
-            w3 = inout(reg) cur_w3 => _,
-            ppx = inout(reg) p_px => _,
-            psc = inout(reg) p_sc => _,
-            rem = inout(reg) rem => _,
+            "vwmul.vv v26, v6, v16", "vwmacc.vv v26, v7, v17",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {o0}, v1",
+            "vmv.x.s {o1}, v2",
+            "vmv.x.s {o2}, v3",
+            "vmv.x.s {o3}, v8",
+            pw0 = in(reg) pw0,
+            pw1 = in(reg) pw1,
+            pw2 = in(reg) pw2,
+            pw3 = in(reg) pw3,
+            px = in(reg) px_qs,
             c16 = in(reg) c16,
-            pa0 = in(reg) acc_v[0].as_mut_ptr(),
-            pa1 = in(reg) acc_v[1].as_mut_ptr(),
-            pa2 = in(reg) acc_v[2].as_mut_ptr(),
-            pa3 = in(reg) acc_v[3].as_mut_ptr(),
+            o0 = lateout(reg) o0,
+            o1 = lateout(reg) o1,
+            o2 = lateout(reg) o2,
+            o3 = lateout(reg) o3,
             out("t0") _,
-            out("t1") _,
-            out("ft0") _,
-            out("v0") _,
-            out("v5") _,
-            out("v6") _,
-            out("v7") _,
-            out("v16") _,
-            out("v17") _,
-            out("v18") _,
-            out("v20") _,
-            out("v21") _,
-            out("v24") _,
-            out("v25") _,
-            out("v26") _,
-            out("v27") _,
-            out("v28") _,
-            out("v29") _,
-            out("v30") _,
-            out("v31") _,
-            options(nostack),
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v5") _, out("v6") _, out("v7") _, out("v8") _,
+            out("v16") _, out("v17") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack, readonly),
         );
     }
+    [o0, o1, o2, o3]
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -1962,39 +1814,29 @@ fn dot_q5_0_q8_0_4row_v256(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
-    const K_BATCH: usize = 8;
-    let mut acc_v = [[0.0_f32; 16]; 4];
-    let mut px_ptrs = [core::ptr::null::<i8>(); K_BATCH];
-    let mut scales = [[0.0_f32; 4]; K_BATCH];
-    let pw = [r0.as_ptr(), r1.as_ptr(), r2.as_ptr(), r3.as_ptr()];
-    let n_blks = x_blocks.len();
-    let mut base = 0_usize;
-    while base < n_blks {
-        let len = (n_blks - base).min(K_BATCH);
-        for i in 0..len {
-            let xb = &x_blocks[base + i];
-            px_ptrs[i] = xb.qs.as_ptr();
-            if xb.d == 0.0 {
-                scales[i] = [0.0; 4];
-            } else {
-                let off = (base + i) * Q5_0_BLOCK_BYTES;
-                scales[i] = [
-                    f16_to_f32_finite(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d,
-                ];
-            }
+    let mut acc = [0.0_f32; 4];
+    for (idx, xb) in x_blocks.iter().enumerate() {
+        if xb.d == 0.0 {
+            continue;
         }
-        accum_q5_0_batch_4x_v256(&pw, &px_ptrs[..len], &scales[..len], base, &mut acc_v);
-        base += len;
+        let off = idx * Q5_0_BLOCK_BYTES;
+        let dots = dot_q5_0_q8_0_block_4x_v256(
+            r0[off..].as_ptr(),
+            r1[off..].as_ptr(),
+            r2[off..].as_ptr(),
+            r3[off..].as_ptr(),
+            xb.qs.as_ptr(),
+        );
+        acc[0] += i32_to_f32(dots[0])
+            * (f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d);
+        acc[1] += i32_to_f32(dots[1])
+            * (f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d);
+        acc[2] += i32_to_f32(dots[2])
+            * (f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d);
+        acc[3] += i32_to_f32(dots[3])
+            * (f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d);
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    acc
 }
 
 #[inline]
@@ -2075,107 +1917,137 @@ pub(crate) fn dot_q8_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-fn accum_q8_0_batch_4x_v256(
-    pw: &[*const u8; 4],
-    px_ptrs: &[*const i8],
-    scales: &[[f32; 4]],
-    b_start: usize,
-    acc_v: &mut [[f32; 32]; 4],
+fn dot_q8_0_q8_0_pair_4x_v256(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px0: *const i8,
+    px1: *const i8,
+    out_i32: &mut [i32; 8],
 ) {
-    let cnt = px_ptrs.len();
-    if cnt == 0 {
-        return;
-    }
-    // SAFETY: Caller guarantees `vlenb >= 32`, `cnt <= scales.len()`, each `pw[r]` holds `Q8_0`
-    // `i8` payloads at `+2` (`34` bytes/block), and each `px_ptrs[i]` holds 32 `i8`s.
-    // `v16..v31` (`e32,m4` x 4) stay live across all `cnt` blocks with zero horizontal reductions.
+    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw*` holds 2 consecutive `Q8_0` blocks
+    // (`34` bytes stride, `qs` at `+2` and `+36`), and `px0`/`px1` hold 32 `i8` bytes each.
+    // Grouped `e8,m1 -> e16,m2` keeps `v0=0` across both blocks and extracts all 8 `i32` sums once.
     unsafe {
-        let p_px = px_ptrs.as_ptr();
-        let p_sc = scales.as_ptr();
-        let rem = cnt;
-        let cur_w0 = pw[0].add(b_start * Q8_0_BLOCK_BYTES);
-        let cur_w1 = pw[1].add(b_start * Q8_0_BLOCK_BYTES);
-        let cur_w2 = pw[2].add(b_start * Q8_0_BLOCK_BYTES);
-        let cur_w3 = pw[3].add(b_start * Q8_0_BLOCK_BYTES);
         core::arch::asm!(
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vle32.v v16, ({pa0})",
-            "vle32.v v20, ({pa1})",
-            "vle32.v v24, ({pa2})",
-            "vle32.v v28, ({pa3})",
-            "2:",
-            "ld t0, 0({ppx})",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            // Block 0
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vle8.v v2, (t0)",
-            // Row 0
-            "vle8.v v3, ({w0})",
-            "vwmul.vv v4, v3, v2",
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-            "flw ft0, 0({psc})", "vfmacc.vf v16, ft0, v8",
-            // Row 1
+            "vle8.v v16, ({px0})",
+            "vle8.v v4,  ({pw0})",
+            "vle8.v v5,  ({pw1})",
+            "vle8.v v6,  ({pw2})",
+            "vle8.v v7,  ({pw3})",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v22, v5, v16",
+            "vwmul.vv v24, v6, v16",
+            "vwmul.vv v26, v7, v16",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            // Block 1 (stride 34B per Q8_0 block)
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vle8.v v3, ({w1})",
-            "vwmul.vv v4, v3, v2",
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-            "flw ft0, 4({psc})", "vfmacc.vf v20, ft0, v8",
-            // Row 2
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vle8.v v3, ({w2})",
-            "vwmul.vv v4, v3, v2",
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-            "flw ft0, 8({psc})", "vfmacc.vf v24, ft0, v8",
-            // Row 3
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vle8.v v3, ({w3})",
-            "vwmul.vv v4, v3, v2",
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-            "flw ft0, 12({psc})", "vfmacc.vf v28, ft0, v8",
-            "addi {w0}, {w0}, 34",
-            "addi {w1}, {w1}, 34",
-            "addi {w2}, {w2}, 34",
-            "addi {w3}, {w3}, 34",
-            "addi {ppx}, {ppx}, 8",
-            "addi {psc}, {psc}, 16",
-            "addi {rem}, {rem}, -1",
-            "bnez {rem}, 2b",
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vse32.v v16, ({pa0})",
-            "vse32.v v20, ({pa1})",
-            "vse32.v v24, ({pa2})",
-            "vse32.v v28, ({pa3})",
-            w0 = inout(reg) cur_w0 => _,
-            w1 = inout(reg) cur_w1 => _,
-            w2 = inout(reg) cur_w2 => _,
-            w3 = inout(reg) cur_w3 => _,
-            ppx = inout(reg) p_px => _,
-            psc = inout(reg) p_sc => _,
-            rem = inout(reg) rem => _,
+            "vle8.v v16, ({px1})",
+            "addi t0, {pw0}, 34", "vle8.v v4, (t0)",
+            "addi t1, {pw1}, 34", "vle8.v v5, (t1)",
+            "addi t2, {pw2}, 34", "vle8.v v6, (t2)",
+            "addi t3, {pw3}, 34", "vle8.v v7, (t3)",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v22, v5, v16",
+            "vwmul.vv v24, v6, v16",
+            "vwmul.vv v26, v7, v16",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v9,  v20, v0",
+            "vwredsum.vs v10, v22, v0",
+            "vwredsum.vs v11, v24, v0",
+            "vwredsum.vs v12, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v1",  "sw t0, 0({po})",
+            "vmv.x.s t0, v2",  "sw t0, 4({po})",
+            "vmv.x.s t0, v3",  "sw t0, 8({po})",
+            "vmv.x.s t0, v8",  "sw t0, 12({po})",
+            "vmv.x.s t0, v9",  "sw t0, 16({po})",
+            "vmv.x.s t0, v10", "sw t0, 20({po})",
+            "vmv.x.s t0, v11", "sw t0, 24({po})",
+            "vmv.x.s t0, v12", "sw t0, 28({po})",
+            pw0 = in(reg) pw0,
+            pw1 = in(reg) pw1,
+            pw2 = in(reg) pw2,
+            pw3 = in(reg) pw3,
+            px0 = in(reg) px0,
+            px1 = in(reg) px1,
+            po = in(reg) out_i32.as_mut_ptr(),
             vl32 = in(reg) 32_usize,
-            pa0 = in(reg) acc_v[0].as_mut_ptr(),
-            pa1 = in(reg) acc_v[1].as_mut_ptr(),
-            pa2 = in(reg) acc_v[2].as_mut_ptr(),
-            pa3 = in(reg) acc_v[3].as_mut_ptr(),
-            out("t0") _,
-            out("ft0") _,
-            out("v2") _,
-            out("v3") _,
-            out("v4") _,
-            out("v5") _,
-            out("v8") _,
-            out("v9") _,
-            out("v10") _,
-            out("v11") _,
-            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            out("t0") _, out("t1") _, out("t2") _, out("t3") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
+            out("v16") _,
             out("v20") _, out("v21") _, out("v22") _, out("v23") _,
             out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
             options(nostack),
         );
     }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn dot_q8_0_q8_0_block_4x_v256(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px: *const i8,
+) -> [i32; 4] {
+    let (o0, o1, o2, o3): (i32, i32, i32, i32);
+    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw*` and `px` hold 32 readable `i8` bytes.
+    unsafe {
+        core::arch::asm!(
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vl32}, e8, m1, ta, ma",
+            "vle8.v v16, ({px})",
+            "vle8.v v4,  ({pw0})",
+            "vle8.v v5,  ({pw1})",
+            "vle8.v v6,  ({pw2})",
+            "vle8.v v7,  ({pw3})",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v22, v5, v16",
+            "vwmul.vv v24, v6, v16",
+            "vwmul.vv v26, v7, v16",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {o0}, v1",
+            "vmv.x.s {o1}, v2",
+            "vmv.x.s {o2}, v3",
+            "vmv.x.s {o3}, v8",
+            pw0 = in(reg) pw0,
+            pw1 = in(reg) pw1,
+            pw2 = in(reg) pw2,
+            pw3 = in(reg) pw3,
+            px = in(reg) px,
+            vl32 = in(reg) 32_usize,
+            o0 = lateout(reg) o0,
+            o1 = lateout(reg) o1,
+            o2 = lateout(reg) o2,
+            o3 = lateout(reg) o3,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _,
+            out("v16") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack, readonly),
+        );
+    }
+    [o0, o1, o2, o3]
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -2187,59 +2059,78 @@ fn dot_q8_0_q8_0_4row_v256(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
-    const K_BATCH: usize = 8;
-    let mut acc_v = [[0.0_f32; 32]; 4];
-    let mut px_ptrs = [core::ptr::null::<i8>(); K_BATCH];
-    let mut scales = [[0.0_f32; 4]; K_BATCH];
-    let pw = [
-        r0[2..].as_ptr(),
-        r1[2..].as_ptr(),
-        r2[2..].as_ptr(),
-        r3[2..].as_ptr(),
-    ];
+    let mut acc = [0.0_f32; 4];
+    let mut pair_dots = [0_i32; 8];
     let n_blks = x_blocks.len();
-    let mut base = 0_usize;
-    while base < n_blks {
-        let len = (n_blks - base).min(K_BATCH);
-        for i in 0..len {
-            let xb = &x_blocks[base + i];
-            px_ptrs[i] = xb.qs.as_ptr();
-            if xb.d == 0.0 {
-                scales[i] = [0.0; 4];
-            } else {
-                let off = (base + i) * Q8_0_BLOCK_BYTES;
-                scales[i] = [
-                    f16_to_f32_finite(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d,
-                ];
-            }
+    let mut idx = 0_usize;
+    while idx + 1 < n_blks {
+        let xb0 = &x_blocks[idx];
+        let xb1 = &x_blocks[idx + 1];
+        let off0 = idx * Q8_0_BLOCK_BYTES;
+        let off1 = off0 + Q8_0_BLOCK_BYTES;
+        dot_q8_0_q8_0_pair_4x_v256(
+            r0[off0 + 2..].as_ptr(),
+            r1[off0 + 2..].as_ptr(),
+            r2[off0 + 2..].as_ptr(),
+            r3[off0 + 2..].as_ptr(),
+            xb0.qs.as_ptr(),
+            xb1.qs.as_ptr(),
+            &mut pair_dots,
+        );
+        if xb0.d != 0.0 {
+            acc[0] += i32_to_f32(pair_dots[0])
+                * (f16_to_f32_fast(u16::from_le_bytes([r0[off0], r0[off0 + 1]])) * xb0.d);
+            acc[1] += i32_to_f32(pair_dots[1])
+                * (f16_to_f32_fast(u16::from_le_bytes([r1[off0], r1[off0 + 1]])) * xb0.d);
+            acc[2] += i32_to_f32(pair_dots[2])
+                * (f16_to_f32_fast(u16::from_le_bytes([r2[off0], r2[off0 + 1]])) * xb0.d);
+            acc[3] += i32_to_f32(pair_dots[3])
+                * (f16_to_f32_fast(u16::from_le_bytes([r3[off0], r3[off0 + 1]])) * xb0.d);
         }
-        accum_q8_0_batch_4x_v256(&pw, &px_ptrs[..len], &scales[..len], base, &mut acc_v);
-        base += len;
+        if xb1.d != 0.0 {
+            acc[0] += i32_to_f32(pair_dots[4])
+                * (f16_to_f32_fast(u16::from_le_bytes([r0[off1], r0[off1 + 1]])) * xb1.d);
+            acc[1] += i32_to_f32(pair_dots[5])
+                * (f16_to_f32_fast(u16::from_le_bytes([r1[off1], r1[off1 + 1]])) * xb1.d);
+            acc[2] += i32_to_f32(pair_dots[6])
+                * (f16_to_f32_fast(u16::from_le_bytes([r2[off1], r2[off1 + 1]])) * xb1.d);
+            acc[3] += i32_to_f32(pair_dots[7])
+                * (f16_to_f32_fast(u16::from_le_bytes([r3[off1], r3[off1 + 1]])) * xb1.d);
+        }
+        idx += 2;
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    if idx < n_blks {
+        let xb = &x_blocks[idx];
+        if xb.d != 0.0 {
+            let off = idx * Q8_0_BLOCK_BYTES;
+            let dots = dot_q8_0_q8_0_block_4x_v256(
+                r0[off + 2..].as_ptr(),
+                r1[off + 2..].as_ptr(),
+                r2[off + 2..].as_ptr(),
+                r3[off + 2..].as_ptr(),
+                xb.qs.as_ptr(),
+            );
+            acc[0] += i32_to_f32(dots[0])
+                * (f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d);
+            acc[1] += i32_to_f32(dots[1])
+                * (f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d);
+            acc[2] += i32_to_f32(dots[2])
+                * (f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d);
+            acc[3] += i32_to_f32(dots[3])
+                * (f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d);
+        }
+    }
+    acc
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "1-row x 4-token Q8_0 RVV kernel pins weights across 4 tokens with deferred reduction"
-)]
 pub(crate) fn dot_q8_0_q8_0_1row_4tok(
     w_row: &[u8],
     x_all: &[BlockQ8_0],
     m_start: usize,
     b_per_row: usize,
 ) -> [f32; 4] {
-    const K_BATCH: usize = 8;
     if crate::ime::vlen_bytes() < 32 {
         return [
             dot_q8_0_q8_0_row(
@@ -2260,110 +2151,30 @@ pub(crate) fn dot_q8_0_q8_0_1row_4tok(
             ),
         ];
     }
-    let mut acc_v = [[0.0_f32; 32]; 4];
-    let mut px_ptrs = [[core::ptr::null::<i8>(); 4]; K_BATCH];
-    let mut scales = [[0.0_f32; 4]; K_BATCH];
-    let mut base = 0_usize;
-    while base < b_per_row {
-        let len = (b_per_row - base).min(K_BATCH);
-        for i in 0..len {
-            let b_idx = base + i;
-            let off = b_idx * Q8_0_BLOCK_BYTES;
-            let dw = f16_to_f32_finite(u16::from_le_bytes([w_row[off], w_row[off + 1]]));
-            for t in 0..4 {
-                let xb = &x_all[(m_start + t) * b_per_row + b_idx];
-                px_ptrs[i][t] = xb.qs.as_ptr();
-                scales[i][t] = dw * xb.d;
-            }
+    let mut acc = [0.0_f32; 4];
+    for b_idx in 0..b_per_row {
+        let off = b_idx * Q8_0_BLOCK_BYTES;
+        let dw = f16_to_f32_fast(u16::from_le_bytes([w_row[off], w_row[off + 1]]));
+        if dw == 0.0 {
+            continue;
         }
-        // SAFETY: `vlenb >= 32`, `w_row` holds `Q8_0` blocks (`34` bytes/block), and each
-        // `px_ptrs[i][t]` carries full provenance for its 32-byte `BlockQ8_0::qs` slice.
-        // Weight vector `v2` is loaded once per block and reused across all 4 tokens.
-        unsafe {
-            let cur_w = w_row.as_ptr().add(base * Q8_0_BLOCK_BYTES + 2);
-            let p_px = px_ptrs.as_ptr();
-            let p_sc = scales.as_ptr();
-            let rem = len;
-            core::arch::asm!(
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vle32.v v16, ({pa0})",
-                "vle32.v v20, ({pa1})",
-                "vle32.v v24, ({pa2})",
-                "vle32.v v28, ({pa3})",
-                "2:",
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vle8.v v2, ({pw})",
-                // tok 0
-                "ld t0, 0({ppx})", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v2, v3",
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-                "flw ft0, 0({psc})", "vfmacc.vf v16, ft0, v8",
-                // tok 1
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 8({ppx})", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v2, v3",
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-                "flw ft0, 4({psc})", "vfmacc.vf v20, ft0, v8",
-                // tok 2
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 16({ppx})", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v2, v3",
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-                "flw ft0, 8({psc})", "vfmacc.vf v24, ft0, v8",
-                // tok 3
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 24({ppx})", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v2, v3",
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vsext.vf2 v8, v4", "vfcvt.f.x.v v8, v8",
-                "flw ft0, 12({psc})", "vfmacc.vf v28, ft0, v8",
-                "addi {pw}, {pw}, 34",
-                "addi {ppx}, {ppx}, 32",
-                "addi {psc}, {psc}, 16",
-                "addi {rem}, {rem}, -1",
-                "bnez {rem}, 2b",
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vse32.v v16, ({pa0})",
-                "vse32.v v20, ({pa1})",
-                "vse32.v v24, ({pa2})",
-                "vse32.v v28, ({pa3})",
-                pw = inout(reg) cur_w => _,
-                ppx = inout(reg) p_px => _,
-                psc = inout(reg) p_sc => _,
-                rem = inout(reg) rem => _,
-                vl32 = in(reg) 32_usize,
-                pa0 = in(reg) acc_v[0].as_mut_ptr(),
-                pa1 = in(reg) acc_v[1].as_mut_ptr(),
-                pa2 = in(reg) acc_v[2].as_mut_ptr(),
-                pa3 = in(reg) acc_v[3].as_mut_ptr(),
-                out("t0") _,
-                out("ft0") _,
-                out("v2") _,
-                out("v3") _,
-                out("v4") _,
-                out("v5") _,
-                out("v8") _,
-                out("v9") _,
-                out("v10") _,
-                out("v11") _,
-                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
-                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
-                options(nostack),
-            );
-        }
-        base += len;
+        let x0 = &x_all[m_start * b_per_row + b_idx];
+        let x1 = &x_all[(m_start + 1) * b_per_row + b_idx];
+        let x2 = &x_all[(m_start + 2) * b_per_row + b_idx];
+        let x3 = &x_all[(m_start + 3) * b_per_row + b_idx];
+        let dots = dot_q8_0_q8_0_block_4x_v256(
+            x0.qs.as_ptr().cast::<u8>(),
+            x1.qs.as_ptr().cast::<u8>(),
+            x2.qs.as_ptr().cast::<u8>(),
+            x3.qs.as_ptr().cast::<u8>(),
+            w_row[off + 2..].as_ptr().cast::<i8>(),
+        );
+        acc[0] += i32_to_f32(dots[0]) * (dw * x0.d);
+        acc[1] += i32_to_f32(dots[1]) * (dw * x1.d);
+        acc[2] += i32_to_f32(dots[2]) * (dw * x2.d);
+        acc[3] += i32_to_f32(dots[3]) * (dw * x3.d);
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    acc
 }
 
 #[inline]
@@ -3568,133 +3379,91 @@ fn dot_q6_k_quad16_1x_rvv(pql_lo: *const u8, pqh: *const u8, px: *const i8) -> [
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
-    clippy::too_many_lines,
-    reason = "deferred-reduction Q4_K 4-row RVV kernel eliminates all 32 per-block vwredsum.vs ops"
-)]
-fn accum_q4_k_block_4x_v256(
+fn dot_q4_k_block_4x_v256(
     pw_rows: &[*const u8; 4],
     px_qs: *const i8,
     scs: &[[u8; 8]; 4],
-    d_eff: &[f32; 4],
-    acc_v: &mut [[f32; 8]; 4],
+    out_sumi: &mut [i32; 4],
 ) {
     // SAFETY: Caller guarantees `vlenb >= 32`, each `pw_rows[r]` holds 128 readable `Q4_K` nibble
     // bytes, `px_qs` holds 256 readable `i8` bytes, and `scs` holds `4 x 8` scale bytes in `0..63`.
-    // Max per-lane sum across 8 sub-blocks is `8 * 63 * 15 * 127 = 960,120`; after folding 32 -> 8
-    // lanes max is `3,840,480 < 2^24` (exact `i32 -> f32` conversion with zero overflow).
+    // Grouped `e8,m1 -> e16,m2 -> e32,m1` executes zero `e32,m4` ops, zero `vslidedown.vi`, and
+    // zero stack accumulators while reusing loaded `w0..w3` across low and high nibble halves.
     unsafe {
         let px = px_qs;
-        let q_off = 0_usize;
-        let sc_off = 0_usize;
+        let qoff = 0_usize;
+        let scoff = 0_usize;
         let rem = 4_usize;
         core::arch::asm!(
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vmv.v.i v16, 0",
-            "vmv.v.i v20, 0",
-            "vmv.v.i v24, 0",
-            "vmv.v.i v28, 0",
+            "li {s0}, 0", "li {s1}, 0", "li {s2}, 0", "li {s3}, 0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "2:",
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
             "addi t0, {px}, 32",
-            "vle8.v v8, ({px})",
-            "vle8.v v9, (t0)",
-            // Row 0
-            "ld t0, 0({pr})", "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 0(t1)", "lbu t1, 1(t1)",
-            "vand.vi v3, v2, 15", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t2, v4",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
+            "ld t0, 0({pr})",  "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "ld t0, 8({pr})",  "add t0, t0, {qoff}", "vle8.v v5, (t0)",
+            "ld t0, 16({pr})", "add t0, t0, {qoff}", "vle8.v v6, (t0)",
+            "ld t0, 24({pr})", "add t0, t0, {qoff}", "vle8.v v7, (t0)",
+            // Low nibbles x 4 rows in e8, m1
+            "vand.vi v18, v4, 15", "vwmul.vv v20, v18, v16",
+            "vand.vi v18, v5, 15", "vwmul.vv v22, v18, v16",
+            "vand.vi v18, v6, 15", "vwmul.vv v24, v18, v16",
+            "vand.vi v18, v7, 15", "vwmul.vv v26, v18, v16",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            // High nibbles x 4 rows in e8, m1 (w0..w3 still resident in v4..v7!)
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t1, v4",
-            // Row 1
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 8({pr})", "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 8(t1)", "lbu t1, 9(t1)",
-            "vand.vi v3, v2, 15", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t1, v4",
-            // Row 2
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 16({pr})", "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 16(t1)", "lbu t1, 17(t1)",
-            "vand.vi v3, v2, 15", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t1, v4",
-            // Row 3
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 24({pr})", "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 24(t1)", "lbu t1, 25(t1)",
-            "vand.vi v3, v2, 15", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t1, v4",
+            "vsrl.vi v18, v4, 4", "vwmul.vv v20, v18, v17",
+            "vsrl.vi v18, v5, 4", "vwmul.vv v22, v18, v17",
+            "vsrl.vi v18, v6, 4", "vwmul.vv v24, v18, v17",
+            "vsrl.vi v18, v7, 4", "vwmul.vv v26, v18, v17",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v9,  v20, v0",
+            "vwredsum.vs v10, v22, v0",
+            "vwredsum.vs v11, v24, v0",
+            "vwredsum.vs v12, v26, v0",
+            // Extract 8 i32 sums and accumulate scaled sumi[0..4] in scalar regs
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "add t0, {pscs}, {scoff}",
+            "vmv.x.s t1, v1",  "lbu t2, 0(t0)",  "mul t1, t1, t2", "add {s0}, {s0}, t1",
+            "vmv.x.s t1, v9",  "lbu t2, 1(t0)",  "mul t1, t1, t2", "add {s0}, {s0}, t1",
+            "vmv.x.s t1, v2",  "lbu t2, 8(t0)",  "mul t1, t1, t2", "add {s1}, {s1}, t1",
+            "vmv.x.s t1, v10", "lbu t2, 9(t0)",  "mul t1, t1, t2", "add {s1}, {s1}, t1",
+            "vmv.x.s t1, v3",  "lbu t2, 16(t0)", "mul t1, t1, t2", "add {s2}, {s2}, t1",
+            "vmv.x.s t1, v11", "lbu t2, 17(t0)", "mul t1, t1, t2", "add {s2}, {s2}, t1",
+            "vmv.x.s t1, v8",  "lbu t2, 24(t0)", "mul t1, t1, t2", "add {s3}, {s3}, t1",
+            "vmv.x.s t1, v12", "lbu t2, 25(t0)", "mul t1, t1, t2", "add {s3}, {s3}, t1",
             "addi {px}, {px}, 64",
             "addi {qoff}, {qoff}, 32",
             "addi {scoff}, {scoff}, 2",
             "addi {rem}, {rem}, -1",
             "bnez {rem}, 2b",
-            // Fold each 32-lane i32 accumulator -> 8 lanes, convert -> f32, vfmacc into acc_v
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v16, 16", "vadd.vv v16, v16, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v16, 8", "vadd.vv v16, v16, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v16", "vle32.v v11, ({pa})",
-            "flw ft0, 0({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, ({pa})",
-            "addi t0, {pa}, 32",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v20, 16", "vadd.vv v20, v20, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v20, 8", "vadd.vv v20, v20, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v20", "vle32.v v11, (t0)",
-            "flw ft0, 4({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-            "addi t0, {pa}, 64",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v24, 16", "vadd.vv v24, v24, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v24, 8", "vadd.vv v24, v24, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v24", "vle32.v v11, (t0)",
-            "flw ft0, 8({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-            "addi t0, {pa}, 96",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v28, 16", "vadd.vv v28, v28, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v28, 8", "vadd.vv v28, v28, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v28", "vle32.v v11, (t0)",
-            "flw ft0, 12({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
+            "sw {s0}, 0({po})",
+            "sw {s1}, 4({po})",
+            "sw {s2}, 8({po})",
+            "sw {s3}, 12({po})",
             pr = in(reg) pw_rows.as_ptr(),
             px = inout(reg) px => _,
             pscs = in(reg) scs.as_ptr(),
-            pa = in(reg) acc_v[0].as_mut_ptr(),
-            pd = in(reg) d_eff.as_ptr(),
+            po = in(reg) out_sumi.as_mut_ptr(),
             vl32 = in(reg) 32_usize,
-            qoff = inout(reg) q_off => _,
-            scoff = inout(reg) sc_off => _,
+            qoff = inout(reg) qoff => _,
+            scoff = inout(reg) scoff => _,
             rem = inout(reg) rem => _,
-            out("t0") _,
-            out("t1") _,
-            out("t2") _,
-            out("ft0") _,
-            out("v2") _,
-            out("v3") _,
-            out("v4") _,
-            out("v5") _,
-            out("v8") _,
-            out("v9") _,
-            out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            s0 = out(reg) _, s1 = out(reg) _, s2 = out(reg) _, s3 = out(reg) _,
+            out("t0") _, out("t1") _, out("t2") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
+            out("v16") _, out("v17") _, out("v18") _,
             out("v20") _, out("v21") _, out("v22") _, out("v23") _,
             out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
             options(nostack),
         );
     }
@@ -3702,9 +3471,9 @@ fn accum_q4_k_block_4x_v256(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
+#[expect(
     clippy::too_many_lines,
-    reason = "1-row x 4-token Q4_K RVV kernel unpacks weights once and reuses across 4 tokens"
+    reason = "1-row x 4-token Q4_K grouped-LMUL RVV kernel unpacks weights once across 4 tokens"
 )]
 pub(crate) fn dot_q4_k_q8_k_1row_4tok(
     w_row: &[u8],
@@ -3732,170 +3501,137 @@ pub(crate) fn dot_q4_k_q8_k_1row_4tok(
             ),
         ];
     }
-    let mut acc_v = [[0.0_f32; 8]; 4];
-    let mut min_acc = [0.0_f32; 4];
+    let mut acc = [0.0_f32; 4];
+    let mut sumi = [0_i32; 4];
+    let mut px_ptrs = [core::ptr::null::<i8>(); 4];
     for b_idx in 0..b_per_row {
         let off = b_idx * Q4_K_M_BLOCK_BYTES;
         let wb = &w_row[off..off + Q4_K_M_BLOCK_BYTES];
-        let d = f16_to_f32_finite(u16::from_le_bytes([wb[0], wb[1]]));
-        let dmin = f16_to_f32_finite(u16::from_le_bytes([wb[2], wb[3]]));
+        let d = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+        let dmin = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
         if d == 0.0 && dmin == 0.0 {
             continue;
         }
         let (sc, mins) = unpack_q4_q5_k_scales_mins(&wb[4..16]);
-        let mut px_ptrs = [core::ptr::null::<i8>(); 4];
-        let mut d_eff = [0.0_f32; 4];
-        for t in 0..4 {
-            let xb = &x_all[(m_start + t) * b_per_row + b_idx];
-            px_ptrs[t] = xb.qs.as_ptr();
-            d_eff[t] = d * xb.d;
-            if dmin != 0.0 && xb.d != 0.0 {
-                let mut sum_m = 0_i32;
-                for chunk in 0..4 {
-                    let is = chunk * 2;
-                    let bsum_lo =
-                        i32::from(xb.bsums[chunk * 4]) + i32::from(xb.bsums[chunk * 4 + 1]);
-                    let bsum_hi =
-                        i32::from(xb.bsums[chunk * 4 + 2]) + i32::from(xb.bsums[chunk * 4 + 3]);
-                    sum_m += i32::from(mins[is]) * bsum_lo + i32::from(mins[is + 1]) * bsum_hi;
-                }
-                min_acc[t] += (dmin * xb.d) * i32_to_f32(sum_m);
-            }
+        for (t, slot) in px_ptrs.iter_mut().enumerate() {
+            *slot = x_all[(m_start + t) * b_per_row + b_idx].qs.as_ptr();
         }
         // SAFETY: `vlenb >= 32`, `wb[16..144]` holds 128 readable bytes, and each `px_ptrs[t]`
         // carries full provenance for its 256-byte `BlockQ8K::qs` slice.
+        // Grouped `e8,m1 -> e16,m2 -> e32,m1` eliminates all `e32,m4` ops, `vslidedown.vi`,
+        // and stack accumulators while unpacking each weight chunk once across 4 tokens.
         unsafe {
             let pq = wb[16..].as_ptr();
             let psc = sc.as_ptr();
-            let x_off = 0_usize;
+            let xoff = 0_usize;
             let rem = 4_usize;
             core::arch::asm!(
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vmv.v.i v16, 0",
-                "vmv.v.i v20, 0",
-                "vmv.v.i v24, 0",
-                "vmv.v.i v28, 0",
+                "li {s0}, 0", "li {s1}, 0", "li {s2}, 0", "li {s3}, 0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
                 "2:",
                 "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vle8.v v2, ({pq})",
-                "vand.vi v6, v2, 15",
-                "vsrl.vi v7, v2, 4",
-                "lbu t1, 0({psc})",
-                "lbu t2, 1({psc})",
-                // tok 0
-                "ld t0, 0({ppx})", "add t0, t0, {xoff}",
-                "vle8.v v2, (t0)", "addi t0, t0, 32", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v6, v2",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t1, v4",
+                "vle8.v v16, ({pq})",
+                "vand.vi v18, v16, 15",
+                "vsrl.vi v19, v16, 4",
+                // Low half x 4 tokens
+                "ld t0, 0({ppx})",  "add t0, t0, {xoff}", "vle8.v v4, (t0)",
+                "ld t0, 8({ppx})",  "add t0, t0, {xoff}", "vle8.v v5, (t0)",
+                "ld t0, 16({ppx})", "add t0, t0, {xoff}", "vle8.v v6, (t0)",
+                "ld t0, 24({ppx})", "add t0, t0, {xoff}", "vle8.v v7, (t0)",
+                "vwmul.vv v20, v18, v4",
+                "vwmul.vv v22, v18, v5",
+                "vwmul.vv v24, v18, v6",
+                "vwmul.vv v26, v18, v7",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0",
+                "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0",
+                "vwredsum.vs v8, v26, v0",
+                // High half x 4 tokens
                 "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vwmul.vv v4, v7, v3",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t2, v4",
-                // tok 1
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 8({ppx})", "add t0, t0, {xoff}",
-                "vle8.v v2, (t0)", "addi t0, t0, 32", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v6, v2",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t1, v4",
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vwmul.vv v4, v7, v3",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t2, v4",
-                // tok 2
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 16({ppx})", "add t0, t0, {xoff}",
-                "vle8.v v2, (t0)", "addi t0, t0, 32", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v6, v2",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t1, v4",
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vwmul.vv v4, v7, v3",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t2, v4",
-                // tok 3
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 24({ppx})", "add t0, t0, {xoff}",
-                "vle8.v v2, (t0)", "addi t0, t0, 32", "vle8.v v3, (t0)",
-                "vwmul.vv v4, v6, v2",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t1, v4",
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "vwmul.vv v4, v7, v3",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t2, v4",
+                "addi t1, {xoff}, 32",
+                "ld t0, 0({ppx})",  "add t0, t0, t1", "vle8.v v4, (t0)",
+                "ld t0, 8({ppx})",  "add t0, t0, t1", "vle8.v v5, (t0)",
+                "ld t0, 16({ppx})", "add t0, t0, t1", "vle8.v v6, (t0)",
+                "ld t0, 24({ppx})", "add t0, t0, t1", "vle8.v v7, (t0)",
+                "vwmul.vv v20, v19, v4",
+                "vwmul.vv v22, v19, v5",
+                "vwmul.vv v24, v19, v6",
+                "vwmul.vv v26, v19, v7",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v9,  v20, v0",
+                "vwredsum.vs v10, v22, v0",
+                "vwredsum.vs v11, v24, v0",
+                "vwredsum.vs v12, v26, v0",
+                // Extract 8 i32 sums and scale by sc_lo / sc_hi
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "lbu t1, 0({psc})", "lbu t2, 1({psc})",
+                "vmv.x.s t0, v1",  "mul t0, t0, t1", "add {s0}, {s0}, t0",
+                "vmv.x.s t0, v9",  "mul t0, t0, t2", "add {s0}, {s0}, t0",
+                "vmv.x.s t0, v2",  "mul t0, t0, t1", "add {s1}, {s1}, t0",
+                "vmv.x.s t0, v10", "mul t0, t0, t2", "add {s1}, {s1}, t0",
+                "vmv.x.s t0, v3",  "mul t0, t0, t1", "add {s2}, {s2}, t0",
+                "vmv.x.s t0, v11", "mul t0, t0, t2", "add {s2}, {s2}, t0",
+                "vmv.x.s t0, v8",  "mul t0, t0, t1", "add {s3}, {s3}, t0",
+                "vmv.x.s t0, v12", "mul t0, t0, t2", "add {s3}, {s3}, t0",
                 "addi {pq}, {pq}, 32",
                 "addi {psc}, {psc}, 2",
                 "addi {xoff}, {xoff}, 64",
                 "addi {rem}, {rem}, -1",
                 "bnez {rem}, 2b",
-                // Fold 32 -> 8 lanes and accumulate into acc_v
-                "vsetivli zero, 16, e32, m4, ta, ma",
-                "vslidedown.vi v12, v16, 16", "vadd.vv v16, v16, v12",
-                "vsetivli zero, 8, e32, m4, ta, ma",
-                "vslidedown.vi v12, v16, 8", "vadd.vv v16, v16, v12",
-                "vsetivli zero, 8, e32, m1, ta, ma",
-                "vfcvt.f.x.v v10, v16", "vle32.v v11, ({pa})",
-                "flw ft0, 0({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, ({pa})",
-                "addi t0, {pa}, 32",
-                "vsetivli zero, 16, e32, m4, ta, ma",
-                "vslidedown.vi v12, v20, 16", "vadd.vv v20, v20, v12",
-                "vsetivli zero, 8, e32, m4, ta, ma",
-                "vslidedown.vi v12, v20, 8", "vadd.vv v20, v20, v12",
-                "vsetivli zero, 8, e32, m1, ta, ma",
-                "vfcvt.f.x.v v10, v20", "vle32.v v11, (t0)",
-                "flw ft0, 4({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-                "addi t0, {pa}, 64",
-                "vsetivli zero, 16, e32, m4, ta, ma",
-                "vslidedown.vi v12, v24, 16", "vadd.vv v24, v24, v12",
-                "vsetivli zero, 8, e32, m4, ta, ma",
-                "vslidedown.vi v12, v24, 8", "vadd.vv v24, v24, v12",
-                "vsetivli zero, 8, e32, m1, ta, ma",
-                "vfcvt.f.x.v v10, v24", "vle32.v v11, (t0)",
-                "flw ft0, 8({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-                "addi t0, {pa}, 96",
-                "vsetivli zero, 16, e32, m4, ta, ma",
-                "vslidedown.vi v12, v28, 16", "vadd.vv v28, v28, v12",
-                "vsetivli zero, 8, e32, m4, ta, ma",
-                "vslidedown.vi v12, v28, 8", "vadd.vv v28, v28, v12",
-                "vsetivli zero, 8, e32, m1, ta, ma",
-                "vfcvt.f.x.v v10, v28", "vle32.v v11, (t0)",
-                "flw ft0, 12({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
+                "sw {s0}, 0({po})",
+                "sw {s1}, 4({po})",
+                "sw {s2}, 8({po})",
+                "sw {s3}, 12({po})",
                 pq = inout(reg) pq => _,
                 psc = inout(reg) psc => _,
                 ppx = in(reg) px_ptrs.as_ptr(),
-                pa = in(reg) acc_v[0].as_mut_ptr(),
-                pd = in(reg) d_eff.as_ptr(),
+                po = in(reg) sumi.as_mut_ptr(),
                 vl32 = in(reg) 32_usize,
-                xoff = inout(reg) x_off => _,
+                xoff = inout(reg) xoff => _,
                 rem = inout(reg) rem => _,
-                out("t0") _,
-                out("t1") _,
-                out("t2") _,
-                out("ft0") _,
-                out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-                out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                s0 = out(reg) _, s1 = out(reg) _, s2 = out(reg) _, s3 = out(reg) _,
+                out("t0") _, out("t1") _, out("t2") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
+                out("v16") _, out("v18") _, out("v19") _,
                 out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                 out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
                 options(nostack),
             );
         }
+        for t in 0..4 {
+            let xb = &x_all[(m_start + t) * b_per_row + b_idx];
+            if xb.d == 0.0 {
+                continue;
+            }
+            let mut sum_m = 0_i32;
+            for chunk in 0..4 {
+                let is = chunk * 2;
+                let bsum_lo = i32::from(xb.bsums[chunk * 4]) + i32::from(xb.bsums[chunk * 4 + 1]);
+                let bsum_hi =
+                    i32::from(xb.bsums[chunk * 4 + 2]) + i32::from(xb.bsums[chunk * 4 + 3]);
+                sum_m += i32::from(mins[is]) * bsum_lo + i32::from(mins[is + 1]) * bsum_hi;
+            }
+            acc[t] += (d * xb.d) * i32_to_f32(sumi[t]) - (dmin * xb.d) * i32_to_f32(sum_m);
+        }
     }
-    [
-        acc_v[0].iter().sum::<f32>() - min_acc[0],
-        acc_v[1].iter().sum::<f32>() - min_acc[1],
-        acc_v[2].iter().sum::<f32>() - min_acc[2],
-        acc_v[3].iter().sum::<f32>() - min_acc[3],
-    ]
+    acc
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
 fn dot_q4_k_q8_k_row_rvv(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     if crate::ime::vlen_bytes() >= 32 {
-        let mut acc_v = [0.0_f32; 8];
-        let mut min_acc = 0.0_f32;
+        let mut acc = 0.0_f32;
         for (wb, xb) in w_blocks
             .chunks_exact(Q4_K_M_BLOCK_BYTES)
             .zip(x_blocks.iter())
         {
-            let d = f16_to_f32_finite(u16::from_le_bytes([wb[0], wb[1]]));
-            let dmin = f16_to_f32_finite(u16::from_le_bytes([wb[2], wb[3]]));
+            let d = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+            let dmin = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
             if (d == 0.0 && dmin == 0.0) || xb.d == 0.0 {
                 continue;
             }
@@ -3908,8 +3644,7 @@ fn dot_q4_k_q8_k_row_rvv(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
                     i32::from(xb.bsums[chunk * 4 + 2]) + i32::from(xb.bsums[chunk * 4 + 3]);
                 sum_m += i32::from(mins[is]) * bsum_lo + i32::from(mins[is + 1]) * bsum_hi;
             }
-            min_acc += (dmin * xb.d) * i32_to_f32(sum_m);
-            let d_eff = d * xb.d;
+            let sumi: i32;
             // SAFETY: `vlenb >= 32`, `wb[16..144]` holds 128 readable bytes, and `xb.qs` holds 256.
             unsafe {
                 let pq = wb[16..].as_ptr();
@@ -3917,57 +3652,53 @@ fn dot_q4_k_q8_k_row_rvv(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
                 let psc = sc.as_ptr();
                 let rem = 4_usize;
                 core::arch::asm!(
-                    "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                    "vmv.v.i v16, 0",
+                    "li {sumi}, 0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.v.i v0, 0",
                     "2:",
                     "vsetvli zero, {vl32}, e8, m1, ta, ma",
                     "addi t0, {px}, 32",
-                    "vle8.v v8, ({px})",
-                    "vle8.v v9, (t0)",
-                    "vle8.v v2, ({pq})",
+                    "vle8.v v16, ({px})",
+                    "vle8.v v17, (t0)",
+                    "vle8.v v4, ({pq})",
+                    "vand.vi v18, v4, 15", "vwmul.vv v20, v18, v16",
+                    "vsrl.vi v18, v4, 4",  "vwmul.vv v22, v18, v17",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0",
+                    "vwredsum.vs v2, v22, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
                     "lbu t1, 0({psc})", "lbu t2, 1({psc})",
-                    "vand.vi v3, v2, 15", "vwmul.vv v4, v3, v8",
-                    "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t1, v4",
-                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                    "vsrl.vi v3, v2, 4", "vwmul.vv v4, v3, v9",
-                    "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t2, v4",
+                    "vmv.x.s t0, v1", "mul t0, t0, t1", "add {sumi}, {sumi}, t0",
+                    "vmv.x.s t0, v2", "mul t0, t0, t2", "add {sumi}, {sumi}, t0",
                     "addi {px}, {px}, 64",
                     "addi {pq}, {pq}, 32",
                     "addi {psc}, {psc}, 2",
                     "addi {rem}, {rem}, -1",
                     "bnez {rem}, 2b",
-                    "vsetivli zero, 16, e32, m4, ta, ma",
-                    "vslidedown.vi v12, v16, 16", "vadd.vv v16, v16, v12",
-                    "vsetivli zero, 8, e32, m4, ta, ma",
-                    "vslidedown.vi v12, v16, 8", "vadd.vv v16, v16, v12",
-                    "vsetivli zero, 8, e32, m1, ta, ma",
-                    "vfcvt.f.x.v v10, v16", "vle32.v v11, ({pa})",
-                    "vfmacc.vf v11, {deff}, v10", "vse32.v v11, ({pa})",
                     pq = inout(reg) pq => _,
                     px = inout(reg) px => _,
                     psc = inout(reg) psc => _,
-                    pa = in(reg) acc_v.as_mut_ptr(),
-                    deff = in(freg) d_eff,
                     vl32 = in(reg) 32_usize,
                     rem = inout(reg) rem => _,
+                    sumi = lateout(reg) sumi,
                     out("t0") _, out("t1") _, out("t2") _,
-                    out("v2") _, out("v3") _, out("v4") _, out("v5") _,
-                    out("v8") _, out("v9") _,
-                    out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
-                    out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-                    options(nostack),
+                    out("v0") _, out("v1") _, out("v2") _, out("v4") _,
+                    out("v16") _, out("v17") _, out("v18") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    options(nostack, readonly),
                 );
             }
+            acc += (d * xb.d) * i32_to_f32(sumi) - (dmin * xb.d) * i32_to_f32(sum_m);
         }
-        return acc_v.iter().sum::<f32>() - min_acc;
+        return acc;
     }
     let mut acc = 0.0_f32;
     for (wb, xb) in w_blocks
         .chunks_exact(Q4_K_M_BLOCK_BYTES)
         .zip(x_blocks.iter())
     {
-        let d = f16_to_f32_finite(u16::from_le_bytes([wb[0], wb[1]]));
-        let dmin = f16_to_f32_finite(u16::from_le_bytes([wb[2], wb[3]]));
+        let d = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+        let dmin = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
         if (d == 0.0 && dmin == 0.0) || xb.d == 0.0 {
             continue;
         }
@@ -3992,10 +3723,6 @@ fn dot_q4_k_q8_k_row_rvv(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Q4_K 4-row dispatch pairs vlenb>=32 deferred reduction with vlenb<32 fallback"
-)]
 fn dot_q4_k_q8_k_4row_rvv(
     r0: &[u8],
     r1: &[u8],
@@ -4004,8 +3731,8 @@ fn dot_q4_k_q8_k_4row_rvv(
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
     if crate::ime::vlen_bytes() >= 32 {
-        let mut acc_v = [[0.0_f32; 8]; 4];
-        let mut min_acc = [0.0_f32; 4];
+        let mut acc = [0.0_f32; 4];
+        let mut sumi = [0_i32; 4];
         let mut scs = [[0_u8; 8]; 4];
         let mut mins = [[0_u8; 8]; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -4019,16 +3746,23 @@ fn dot_q4_k_q8_k_4row_rvv(
                 &r2[off..off + Q4_K_M_BLOCK_BYTES],
                 &r3[off..off + Q4_K_M_BLOCK_BYTES],
             ];
-            let mut d_eff = [0.0_f32; 4];
             for r in 0..4 {
-                let d = f16_to_f32_finite(u16::from_le_bytes([rows[r][0], rows[r][1]]));
-                let dmin = f16_to_f32_finite(u16::from_le_bytes([rows[r][2], rows[r][3]]));
-                d_eff[r] = d * xb.d;
                 let (s, m) = unpack_q4_q5_k_scales_mins(&rows[r][4..16]);
                 scs[r] = s;
                 mins[r] = m;
+            }
+            let pw_rows = [
+                rows[0][16..].as_ptr(),
+                rows[1][16..].as_ptr(),
+                rows[2][16..].as_ptr(),
+                rows[3][16..].as_ptr(),
+            ];
+            dot_q4_k_block_4x_v256(&pw_rows, xb.qs.as_ptr(), &scs, &mut sumi);
+            for r in 0..4 {
+                let d = f16_to_f32_fast(u16::from_le_bytes([rows[r][0], rows[r][1]]));
+                let dmin = f16_to_f32_fast(u16::from_le_bytes([rows[r][2], rows[r][3]]));
+                let mut sum_m = 0_i32;
                 if dmin != 0.0 {
-                    let mut sum_m = 0_i32;
                     for chunk in 0..4 {
                         let is = chunk * 2;
                         let bsum_lo =
@@ -4038,23 +3772,11 @@ fn dot_q4_k_q8_k_4row_rvv(
                         sum_m +=
                             i32::from(mins[r][is]) * bsum_lo + i32::from(mins[r][is + 1]) * bsum_hi;
                     }
-                    min_acc[r] += (dmin * xb.d) * i32_to_f32(sum_m);
                 }
+                acc[r] += (d * xb.d) * i32_to_f32(sumi[r]) - (dmin * xb.d) * i32_to_f32(sum_m);
             }
-            let pw_rows = [
-                rows[0][16..].as_ptr(),
-                rows[1][16..].as_ptr(),
-                rows[2][16..].as_ptr(),
-                rows[3][16..].as_ptr(),
-            ];
-            accum_q4_k_block_4x_v256(&pw_rows, xb.qs.as_ptr(), &scs, &d_eff, &mut acc_v);
         }
-        return [
-            acc_v[0].iter().sum::<f32>() - min_acc[0],
-            acc_v[1].iter().sum::<f32>() - min_acc[1],
-            acc_v[2].iter().sum::<f32>() - min_acc[2],
-            acc_v[3].iter().sum::<f32>() - min_acc[3],
-        ];
+        return acc;
     }
     let mut acc = [0.0_f32; 4];
     let mut chunk_sums = [0_i32; 8];
@@ -4098,8 +3820,8 @@ fn dot_q4_k_q8_k_4row_rvv(
             }
         }
         for r in 0..4 {
-            let d = f16_to_f32_finite(u16::from_le_bytes([rows[r][0], rows[r][1]]));
-            let dmin = f16_to_f32_finite(u16::from_le_bytes([rows[r][2], rows[r][3]]));
+            let d = f16_to_f32_fast(u16::from_le_bytes([rows[r][0], rows[r][1]]));
+            let dmin = f16_to_f32_fast(u16::from_le_bytes([rows[r][2], rows[r][3]]));
             acc[r] += (d * xb.d) * i32_to_f32(sumi[r]) - (dmin * xb.d) * i32_to_f32(sum_m[r]);
         }
     }
@@ -4108,142 +3830,104 @@ fn dot_q4_k_q8_k_4row_rvv(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
-    clippy::too_many_lines,
-    reason = "deferred-reduction Q5_K 4-row RVV kernel eliminates all 32 per-block vwredsum.vs ops"
-)]
-fn accum_q5_k_block_4x_v256(
+fn dot_q5_k_block_4x_v256(
     pw_rows: &[*const u8; 4],
     px_qs: *const i8,
     scs: &[[u8; 8]; 4],
-    d_eff: &[f32; 4],
-    acc_v: &mut [[f32; 8]; 4],
+    out_sumi: &mut [i32; 4],
 ) {
-    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw_rows[r]` points to a 176-byte `Q5_K` block
-    // (`qh` at `+16`, `qs` at `+48`), and `px_qs` holds 256 `i8` bytes. Max folded lane sum is
-    // `4 * 8 * 63 * 31 * 127 = 7,936,992 < 2^24` (exact `i32 -> f32`).
+    // SAFETY: Caller guarantees `vlenb >= 32`, each `pw_rows[r]` holds a 176-byte `Q5_K` block
+    // (`qh` at `+16`, `qs` at `+48`), and `px_qs` holds 256 `i8` bytes.
     unsafe {
         let px = px_qs;
-        let q_off = 48_usize;
-        let sc_off = 0_usize;
+        let qoff = 48_usize;
+        let scoff = 0_usize;
         let sh1 = 0_usize;
         let rem = 4_usize;
         core::arch::asm!(
-            "vsetvli zero, {vl32}, e32, m4, ta, ma",
-            "vmv.v.i v16, 0",
-            "vmv.v.i v20, 0",
-            "vmv.v.i v24, 0",
-            "vmv.v.i v28, 0",
+            "li {s0}, 0", "li {s1}, 0", "li {s2}, 0", "li {s3}, 0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "2:",
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
             "addi t0, {px}, 32",
-            "vle8.v v8, ({px})",
-            "vle8.v v9, (t0)",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
             "addi t3, {sh1}, 1",
-            // Row 0
-            "ld t0, 0({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)",
-            "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 0(t1)", "lbu t1, 1(t1)",
-            "vand.vi v3, v2, 15", "vsrl.vx v7, v6, {sh1}", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t2, v4",
+            // Low half x 4 rows in e8, m1
+            "ld t0, 0({pr})",  "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vand.vi v18, v4, 15", "vsrl.vx v19, v6, {sh1}", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v20, v18, v16",
+            "ld t0, 8({pr})",  "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vand.vi v18, v4, 15", "vsrl.vx v19, v6, {sh1}", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v22, v18, v16",
+            "ld t0, 16({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vand.vi v18, v4, 15", "vsrl.vx v19, v6, {sh1}", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v24, v18, v16",
+            "ld t0, 24({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vand.vi v18, v4, 15", "vsrl.vx v19, v6, {sh1}", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v26, v18, v16",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            // High half x 4 rows in e8, m1
             "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vsrl.vx v7, v6, t3", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t1, v4",
-            // Row 1
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 8({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)",
-            "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 8(t1)", "lbu t1, 9(t1)",
-            "vand.vi v3, v2, 15", "vsrl.vx v7, v6, {sh1}", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vsrl.vx v7, v6, t3", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v20, t1, v4",
-            // Row 2
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 16({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)",
-            "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 16(t1)", "lbu t1, 17(t1)",
-            "vand.vi v3, v2, 15", "vsrl.vx v7, v6, {sh1}", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vsrl.vx v7, v6, t3", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v24, t1, v4",
-            // Row 3
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "ld t0, 24({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)",
-            "add t0, t0, {qoff}", "vle8.v v2, (t0)",
-            "add t1, {pscs}, {scoff}", "lbu t2, 24(t1)", "lbu t1, 25(t1)",
-            "vand.vi v3, v2, 15", "vsrl.vx v7, v6, {sh1}", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v8",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t2, v4",
-            "vsetvli zero, {vl32}, e8, m1, ta, ma",
-            "vsrl.vi v3, v2, 4", "vsrl.vx v7, v6, t3", "vand.vi v7, v7, 1",
-            "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v9",
-            "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v28, t1, v4",
+            "ld t0, 0({pr})",  "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vsrl.vi v18, v4, 4", "vsrl.vx v19, v6, t3", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v20, v18, v17",
+            "ld t0, 8({pr})",  "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vsrl.vi v18, v4, 4", "vsrl.vx v19, v6, t3", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v22, v18, v17",
+            "ld t0, 16({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vsrl.vi v18, v4, 4", "vsrl.vx v19, v6, t3", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v24, v18, v17",
+            "ld t0, 24({pr})", "addi t1, t0, 16", "vle8.v v6, (t1)", "add t0, t0, {qoff}", "vle8.v v4, (t0)",
+            "vsrl.vi v18, v4, 4", "vsrl.vx v19, v6, t3", "vand.vi v19, v19, 1", "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19",
+            "vwmul.vv v26, v18, v17",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwredsum.vs v9,  v20, v0",
+            "vwredsum.vs v10, v22, v0",
+            "vwredsum.vs v11, v24, v0",
+            "vwredsum.vs v12, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "add t0, {pscs}, {scoff}",
+            "vmv.x.s t1, v1",  "lbu t2, 0(t0)",  "mul t1, t1, t2", "add {s0}, {s0}, t1",
+            "vmv.x.s t1, v9",  "lbu t2, 1(t0)",  "mul t1, t1, t2", "add {s0}, {s0}, t1",
+            "vmv.x.s t1, v2",  "lbu t2, 8(t0)",  "mul t1, t1, t2", "add {s1}, {s1}, t1",
+            "vmv.x.s t1, v10", "lbu t2, 9(t0)",  "mul t1, t1, t2", "add {s1}, {s1}, t1",
+            "vmv.x.s t1, v3",  "lbu t2, 16(t0)", "mul t1, t1, t2", "add {s2}, {s2}, t1",
+            "vmv.x.s t1, v11", "lbu t2, 17(t0)", "mul t1, t1, t2", "add {s2}, {s2}, t1",
+            "vmv.x.s t1, v8",  "lbu t2, 24(t0)", "mul t1, t1, t2", "add {s3}, {s3}, t1",
+            "vmv.x.s t1, v12", "lbu t2, 25(t0)", "mul t1, t1, t2", "add {s3}, {s3}, t1",
             "addi {px}, {px}, 64",
             "addi {qoff}, {qoff}, 32",
             "addi {scoff}, {scoff}, 2",
             "addi {sh1}, {sh1}, 2",
             "addi {rem}, {rem}, -1",
             "bnez {rem}, 2b",
-            // Fold 32 -> 8 lanes per row, convert -> f32, accumulate into acc_v
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v16, 16", "vadd.vv v16, v16, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v16, 8", "vadd.vv v16, v16, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v16", "vle32.v v11, ({pa})",
-            "flw ft0, 0({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, ({pa})",
-            "addi t0, {pa}, 32",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v20, 16", "vadd.vv v20, v20, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v20, 8", "vadd.vv v20, v20, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v20", "vle32.v v11, (t0)",
-            "flw ft0, 4({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-            "addi t0, {pa}, 64",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v24, 16", "vadd.vv v24, v24, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v24, 8", "vadd.vv v24, v24, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v24", "vle32.v v11, (t0)",
-            "flw ft0, 8({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
-            "addi t0, {pa}, 96",
-            "vsetivli zero, 16, e32, m4, ta, ma",
-            "vslidedown.vi v12, v28, 16", "vadd.vv v28, v28, v12",
-            "vsetivli zero, 8, e32, m4, ta, ma",
-            "vslidedown.vi v12, v28, 8", "vadd.vv v28, v28, v12",
-            "vsetivli zero, 8, e32, m1, ta, ma",
-            "vfcvt.f.x.v v10, v28", "vle32.v v11, (t0)",
-            "flw ft0, 12({pd})", "vfmacc.vf v11, ft0, v10", "vse32.v v11, (t0)",
+            "sw {s0}, 0({po})",
+            "sw {s1}, 4({po})",
+            "sw {s2}, 8({po})",
+            "sw {s3}, 12({po})",
             pr = in(reg) pw_rows.as_ptr(),
             px = inout(reg) px => _,
             pscs = in(reg) scs.as_ptr(),
-            pa = in(reg) acc_v[0].as_mut_ptr(),
-            pd = in(reg) d_eff.as_ptr(),
+            po = in(reg) out_sumi.as_mut_ptr(),
             vl32 = in(reg) 32_usize,
-            qoff = inout(reg) q_off => _,
-            scoff = inout(reg) sc_off => _,
+            qoff = inout(reg) qoff => _,
+            scoff = inout(reg) scoff => _,
             sh1 = inout(reg) sh1 => _,
             rem = inout(reg) rem => _,
+            s0 = out(reg) _, s1 = out(reg) _, s2 = out(reg) _, s3 = out(reg) _,
             out("t0") _, out("t1") _, out("t2") _, out("t3") _,
-            out("ft0") _,
-            out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-            out("v8") _, out("v9") _,
-            out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v6") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
             out("v16") _, out("v17") _, out("v18") _, out("v19") _,
             out("v20") _, out("v21") _, out("v22") _, out("v23") _,
             out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
             options(nostack),
         );
     }
@@ -4251,17 +3935,12 @@ fn accum_q5_k_block_4x_v256(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Q5_K 1-row dispatch pairs vlenb>=32 deferred reduction with vlenb<32 fallback"
-)]
 fn dot_q5_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     if crate::ime::vlen_bytes() >= 32 {
-        let mut acc_v = [0.0_f32; 8];
-        let mut min_acc = 0.0_f32;
+        let mut acc = 0.0_f32;
         for (wb, xb) in w_blocks.chunks_exact(Q5_K_BLOCK_BYTES).zip(x_blocks.iter()) {
-            let d = f16_to_f32_finite(u16::from_le_bytes([wb[0], wb[1]]));
-            let dmin = f16_to_f32_finite(u16::from_le_bytes([wb[2], wb[3]]));
+            let d = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+            let dmin = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
             if (d == 0.0 && dmin == 0.0) || xb.d == 0.0 {
                 continue;
             }
@@ -4274,8 +3953,7 @@ fn dot_q5_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
                     i32::from(xb.bsums[chunk * 4 + 2]) + i32::from(xb.bsums[chunk * 4 + 3]);
                 sum_m += i32::from(mins[is]) * bsum_lo + i32::from(mins[is + 1]) * bsum_hi;
             }
-            min_acc += (dmin * xb.d) * i32_to_f32(sum_m);
-            let d_eff = d * xb.d;
+            let sumi: i32;
             // SAFETY: `vlenb >= 32`, `wb` holds 176 bytes (`qh` at `+16`, `qs` at `+48`), `xb.qs` holds 256.
             unsafe {
                 let pqh = wb[16..].as_ptr();
@@ -4285,58 +3963,54 @@ fn dot_q5_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
                 let sh1 = 0_usize;
                 let rem = 4_usize;
                 core::arch::asm!(
-                    "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                    "vmv.v.i v16, 0",
+                    "li {sumi}, 0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.v.i v0, 0",
                     "vsetvli zero, {vl32}, e8, m1, ta, ma",
                     "vle8.v v6, ({pqh})",
                     "2:",
                     "vsetvli zero, {vl32}, e8, m1, ta, ma",
                     "addi t0, {px}, 32",
-                    "vle8.v v8, ({px})", "vle8.v v9, (t0)",
-                    "vle8.v v2, ({pq})",
-                    "lbu t1, 0({psc})", "lbu t2, 1({psc})",
+                    "vle8.v v16, ({px})", "vle8.v v17, (t0)",
+                    "vle8.v v4, ({pq})",
                     "addi t3, {sh1}, 1",
-                    "vand.vi v3, v2, 15", "vsrl.vx v7, v6, {sh1}", "vand.vi v7, v7, 1",
-                    "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v8",
-                    "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t1, v4",
-                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                    "vsrl.vi v3, v2, 4", "vsrl.vx v7, v6, t3", "vand.vi v7, v7, 1",
-                    "vsll.vi v7, v7, 4", "vor.vv v3, v3, v7", "vwmul.vv v4, v3, v9",
-                    "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwmacc.vx v16, t2, v4",
+                    "vand.vi v18, v4, 15", "vsrl.vx v19, v6, {sh1}", "vand.vi v19, v19, 1",
+                    "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19", "vwmul.vv v20, v18, v16",
+                    "vsrl.vi v18, v4, 4", "vsrl.vx v19, v6, t3", "vand.vi v19, v19, 1",
+                    "vsll.vi v19, v19, 4", "vor.vv v18, v18, v19", "vwmul.vv v22, v18, v17",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0",
+                    "vwredsum.vs v2, v22, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "lbu t1, 0({psc})", "lbu t2, 1({psc})",
+                    "vmv.x.s t0, v1", "mul t0, t0, t1", "add {sumi}, {sumi}, t0",
+                    "vmv.x.s t0, v2", "mul t0, t0, t2", "add {sumi}, {sumi}, t0",
                     "addi {px}, {px}, 64", "addi {pq}, {pq}, 32",
                     "addi {psc}, {psc}, 2", "addi {sh1}, {sh1}, 2",
                     "addi {rem}, {rem}, -1", "bnez {rem}, 2b",
-                    "vsetivli zero, 16, e32, m4, ta, ma",
-                    "vslidedown.vi v12, v16, 16", "vadd.vv v16, v16, v12",
-                    "vsetivli zero, 8, e32, m4, ta, ma",
-                    "vslidedown.vi v12, v16, 8", "vadd.vv v16, v16, v12",
-                    "vsetivli zero, 8, e32, m1, ta, ma",
-                    "vfcvt.f.x.v v10, v16", "vle32.v v11, ({pa})",
-                    "vfmacc.vf v11, {deff}, v10", "vse32.v v11, ({pa})",
                     pqh = in(reg) pqh,
                     pq = inout(reg) pq => _,
                     px = inout(reg) px => _,
                     psc = inout(reg) psc => _,
-                    pa = in(reg) acc_v.as_mut_ptr(),
-                    deff = in(freg) d_eff,
                     vl32 = in(reg) 32_usize,
                     sh1 = inout(reg) sh1 => _,
                     rem = inout(reg) rem => _,
+                    sumi = lateout(reg) sumi,
                     out("t0") _, out("t1") _, out("t2") _, out("t3") _,
-                    out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _,
-                    out("v8") _, out("v9") _,
-                    out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v4") _, out("v6") _,
                     out("v16") _, out("v17") _, out("v18") _, out("v19") _,
-                    options(nostack),
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    options(nostack, readonly),
                 );
             }
+            acc += (d * xb.d) * i32_to_f32(sumi) - (dmin * xb.d) * i32_to_f32(sum_m);
         }
-        return acc_v.iter().sum::<f32>() - min_acc;
+        return acc;
     }
     let mut acc = 0.0_f32;
     for (wb, xb) in w_blocks.chunks_exact(Q5_K_BLOCK_BYTES).zip(x_blocks.iter()) {
-        let d = f16_to_f32_finite(u16::from_le_bytes([wb[0], wb[1]]));
-        let dmin = f16_to_f32_finite(u16::from_le_bytes([wb[2], wb[3]]));
+        let d = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+        let dmin = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
         if (d == 0.0 && dmin == 0.0) || xb.d == 0.0 {
             continue;
         }
@@ -4363,10 +4037,6 @@ fn dot_q5_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[expect(
-    clippy::too_many_lines,
-    reason = "Q5_K 4-row dispatch pairs vlenb>=32 deferred reduction with vlenb<32 fallback"
-)]
 fn dot_q5_k_q8_k_4row(
     r0: &[u8],
     r1: &[u8],
@@ -4375,8 +4045,8 @@ fn dot_q5_k_q8_k_4row(
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
     if crate::ime::vlen_bytes() >= 32 {
-        let mut acc_v = [[0.0_f32; 8]; 4];
-        let mut min_acc = [0.0_f32; 4];
+        let mut acc = [0.0_f32; 4];
+        let mut sumi = [0_i32; 4];
         let mut scs = [[0_u8; 8]; 4];
         let mut mins = [[0_u8; 8]; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -4390,16 +4060,23 @@ fn dot_q5_k_q8_k_4row(
                 &r2[off..off + Q5_K_BLOCK_BYTES],
                 &r3[off..off + Q5_K_BLOCK_BYTES],
             ];
-            let mut d_eff = [0.0_f32; 4];
             for r in 0..4 {
-                let d = f16_to_f32_finite(u16::from_le_bytes([rows[r][0], rows[r][1]]));
-                let dmin = f16_to_f32_finite(u16::from_le_bytes([rows[r][2], rows[r][3]]));
-                d_eff[r] = d * xb.d;
                 let (s, m) = unpack_q4_q5_k_scales_mins(&rows[r][4..16]);
                 scs[r] = s;
                 mins[r] = m;
+            }
+            let pw_rows = [
+                rows[0].as_ptr(),
+                rows[1].as_ptr(),
+                rows[2].as_ptr(),
+                rows[3].as_ptr(),
+            ];
+            dot_q5_k_block_4x_v256(&pw_rows, xb.qs.as_ptr(), &scs, &mut sumi);
+            for r in 0..4 {
+                let d = f16_to_f32_fast(u16::from_le_bytes([rows[r][0], rows[r][1]]));
+                let dmin = f16_to_f32_fast(u16::from_le_bytes([rows[r][2], rows[r][3]]));
+                let mut sum_m = 0_i32;
                 if dmin != 0.0 {
-                    let mut sum_m = 0_i32;
                     for chunk in 0..4 {
                         let is = chunk * 2;
                         let bsum_lo =
@@ -4409,23 +4086,11 @@ fn dot_q5_k_q8_k_4row(
                         sum_m +=
                             i32::from(mins[r][is]) * bsum_lo + i32::from(mins[r][is + 1]) * bsum_hi;
                     }
-                    min_acc[r] += (dmin * xb.d) * i32_to_f32(sum_m);
                 }
+                acc[r] += (d * xb.d) * i32_to_f32(sumi[r]) - (dmin * xb.d) * i32_to_f32(sum_m);
             }
-            let pw_rows = [
-                rows[0].as_ptr(),
-                rows[1].as_ptr(),
-                rows[2].as_ptr(),
-                rows[3].as_ptr(),
-            ];
-            accum_q5_k_block_4x_v256(&pw_rows, xb.qs.as_ptr(), &scs, &d_eff, &mut acc_v);
         }
-        return [
-            acc_v[0].iter().sum::<f32>() - min_acc[0],
-            acc_v[1].iter().sum::<f32>() - min_acc[1],
-            acc_v[2].iter().sum::<f32>() - min_acc[2],
-            acc_v[3].iter().sum::<f32>() - min_acc[3],
-        ];
+        return acc;
     }
     let mut acc = [0.0_f32; 4];
     let mut chunk_sums = [0_i32; 8];
@@ -4469,8 +4134,8 @@ fn dot_q5_k_q8_k_4row(
             }
         }
         for r in 0..4 {
-            let d = f16_to_f32_finite(u16::from_le_bytes([rows[r][0], rows[r][1]]));
-            let dmin = f16_to_f32_finite(u16::from_le_bytes([rows[r][2], rows[r][3]]));
+            let d = f16_to_f32_fast(u16::from_le_bytes([rows[r][0], rows[r][1]]));
+            let dmin = f16_to_f32_fast(u16::from_le_bytes([rows[r][2], rows[r][3]]));
             acc[r] += (d * xb.d) * i32_to_f32(sumi[r]) - (dmin * xb.d) * i32_to_f32(sum_m[r]);
         }
     }
@@ -5099,10 +4764,6 @@ pub(crate) fn dot_tq2_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-#[allow(
-    clippy::too_many_lines,
-    reason = "4-row TQ2_0 deferred-reduction RVV kernel processes 32 trits/half with zero vwredsum.vs"
-)]
 fn dot_tq2_0_q8_k_4row_v256(
     r0: &[u8],
     r1: &[u8],
@@ -5110,7 +4771,8 @@ fn dot_tq2_0_q8_k_4row_v256(
     r3: &[u8],
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
-    let mut acc_v = [[0.0_f32; 32]; 4];
+    let mut acc = [0.0_f32; 4];
+    let mut sumi = [0_i32; 4];
     for (idx, xb) in x_blocks.iter().enumerate() {
         if xb.d == 0.0 {
             continue;
@@ -5122,12 +4784,6 @@ fn dot_tq2_0_q8_k_4row_v256(
             &r2[off..off + TQ2_0_BLOCK_BYTES],
             &r3[off..off + TQ2_0_BLOCK_BYTES],
         ];
-        let d_eff = [
-            f16_to_f32_finite(u16::from_le_bytes([rows[0][64], rows[0][65]])) * xb.d,
-            f16_to_f32_finite(u16::from_le_bytes([rows[1][64], rows[1][65]])) * xb.d,
-            f16_to_f32_finite(u16::from_le_bytes([rows[2][64], rows[2][65]])) * xb.d,
-            f16_to_f32_finite(u16::from_le_bytes([rows[3][64], rows[3][65]])) * xb.d,
-        ];
         let pw_rows = [
             rows[0].as_ptr(),
             rows[1].as_ptr(),
@@ -5135,89 +4791,82 @@ fn dot_tq2_0_q8_k_4row_v256(
             rows[3].as_ptr(),
         ];
         // SAFETY: `vlenb >= 32`, each `pw_rows[r]` holds 64 packed trit bytes (`2 x 32B`), and
-        // `xb.qs` holds 256 `i8` bytes (`2 x 128B`). `v16..v31` accumulate all 4 rows in `i32`
-        // across both halves before a single `vfcvt.f.x.v` + `vfmacc.vf` per block.
+        // `xb.qs` holds 256 `i8` bytes (`2 x 128B`). Grouped `e8,m1 -> e16,m2 -> e32,m1` eliminates
+        // all `e32,m4` ops and stack accumulators; `v1, v2, v3, v8` accumulate exact `i32` across both halves.
         unsafe {
             let px = xb.qs.as_ptr();
-            let h_off = 0_usize;
+            let hoff = 0_usize;
             let rem = 2_usize;
             core::arch::asm!(
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vmv.v.i v16, 0", "vmv.v.i v20, 0", "vmv.v.i v24, 0", "vmv.v.i v28, 0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v1, 0", "vmv.v.i v2, 0", "vmv.v.i v3, 0", "vmv.v.i v8, 0",
                 "2:",
                 "vsetvli zero, {vl32}, e8, m1, ta, ma",
                 "addi t0, {px}, 32", "addi t1, {px}, 64", "addi t2, {px}, 96",
-                "vle8.v v8, ({px})", "vle8.v v9, (t0)", "vle8.v v10, (t1)", "vle8.v v11, (t2)",
-                // Row 0 -> v16
-                "ld t0, 0({pr})", "add t0, t0, {hoff}", "vle8.v v2, (t0)",
-                "vand.vi v3, v2, 3", "vadd.vi v3, v3, -1", "vwmul.vv v4, v3, v8",
-                "vsrl.vi v3, v2, 2", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v9",
-                "vsrl.vi v3, v2, 4", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v10",
-                "vsrl.vi v3, v2, 6", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v11",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwadd.wv v16, v16, v4",
-                // Row 1 -> v20
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 8({pr})", "add t0, t0, {hoff}", "vle8.v v2, (t0)",
-                "vand.vi v3, v2, 3", "vadd.vi v3, v3, -1", "vwmul.vv v4, v3, v8",
-                "vsrl.vi v3, v2, 2", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v9",
-                "vsrl.vi v3, v2, 4", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v10",
-                "vsrl.vi v3, v2, 6", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v11",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwadd.wv v20, v20, v4",
-                // Row 2 -> v24
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 16({pr})", "add t0, t0, {hoff}", "vle8.v v2, (t0)",
-                "vand.vi v3, v2, 3", "vadd.vi v3, v3, -1", "vwmul.vv v4, v3, v8",
-                "vsrl.vi v3, v2, 2", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v9",
-                "vsrl.vi v3, v2, 4", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v10",
-                "vsrl.vi v3, v2, 6", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v11",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwadd.wv v24, v24, v4",
-                // Row 3 -> v28
-                "vsetvli zero, {vl32}, e8, m1, ta, ma",
-                "ld t0, 24({pr})", "add t0, t0, {hoff}", "vle8.v v2, (t0)",
-                "vand.vi v3, v2, 3", "vadd.vi v3, v3, -1", "vwmul.vv v4, v3, v8",
-                "vsrl.vi v3, v2, 2", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v9",
-                "vsrl.vi v3, v2, 4", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v10",
-                "vsrl.vi v3, v2, 6", "vand.vi v3, v3, 3", "vadd.vi v3, v3, -1", "vwmacc.vv v4, v3, v11",
-                "vsetvli zero, {vl32}, e16, m2, ta, ma", "vwadd.wv v28, v28, v4",
+                "vle8.v v16, ({px})", "vle8.v v17, (t0)", "vle8.v v18, (t1)", "vle8.v v19, (t2)",
+                // Row 0 -> v20:v21
+                "ld t0, 0({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v20, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v18",
+                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v19",
+                // Row 1 -> v22:v23
+                "ld t0, 8({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v22, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v18",
+                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v19",
+                // Row 2 -> v24:v25
+                "ld t0, 16({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v24, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v18",
+                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v19",
+                // Row 3 -> v26:v27
+                "ld t0, 24({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v26, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v18",
+                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v19",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v1",
+                "vwredsum.vs v2, v22, v2",
+                "vwredsum.vs v3, v24, v3",
+                "vwredsum.vs v8, v26, v8",
                 "addi {px}, {px}, 128",
                 "addi {hoff}, {hoff}, 32",
                 "addi {rem}, {rem}, -1",
                 "bnez {rem}, 2b",
-                // Convert v16..v31 -> f32 and accumulate into acc_v
-                "vsetvli zero, {vl32}, e32, m4, ta, ma",
-                "vfcvt.f.x.v v16, v16", "vle32.v v12, ({pa})", "flw ft0, 0({pd})", "vfmacc.vf v12, ft0, v16", "vse32.v v12, ({pa})",
-                "addi t0, {pa}, 128",
-                "vfcvt.f.x.v v20, v20", "vle32.v v12, (t0)", "flw ft0, 4({pd})", "vfmacc.vf v12, ft0, v20", "vse32.v v12, (t0)",
-                "addi t0, {pa}, 256",
-                "vfcvt.f.x.v v24, v24", "vle32.v v12, (t0)", "flw ft0, 8({pd})", "vfmacc.vf v12, ft0, v24", "vse32.v v12, (t0)",
-                "addi t0, {pa}, 384",
-                "vfcvt.f.x.v v28, v28", "vle32.v v12, (t0)", "flw ft0, 12({pd})", "vfmacc.vf v12, ft0, v28", "vse32.v v12, (t0)",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 0({po})",
+                "vmv.x.s t0, v2", "sw t0, 4({po})",
+                "vmv.x.s t0, v3", "sw t0, 8({po})",
+                "vmv.x.s t0, v8", "sw t0, 12({po})",
                 pr = in(reg) pw_rows.as_ptr(),
                 px = inout(reg) px => _,
-                pa = in(reg) acc_v[0].as_mut_ptr(),
-                pd = in(reg) d_eff.as_ptr(),
+                po = in(reg) sumi.as_mut_ptr(),
                 vl32 = in(reg) 32_usize,
-                hoff = inout(reg) h_off => _,
+                hoff = inout(reg) hoff => _,
                 rem = inout(reg) rem => _,
                 out("t0") _, out("t1") _, out("t2") _,
-                out("ft0") _,
-                out("v2") _, out("v3") _, out("v4") _, out("v5") _,
-                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
-                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v8") _,
                 out("v16") _, out("v17") _, out("v18") _, out("v19") _,
                 out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                 out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
                 options(nostack),
             );
         }
+        acc[0] += i32_to_f32(sumi[0])
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[0][64], rows[0][65]])) * xb.d);
+        acc[1] += i32_to_f32(sumi[1])
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[1][64], rows[1][65]])) * xb.d);
+        acc[2] += i32_to_f32(sumi[2])
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[2][64], rows[2][65]])) * xb.d);
+        acc[3] += i32_to_f32(sumi[3])
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[3][64], rows[3][65]])) * xb.d);
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    acc
 }
 
 #[inline]
@@ -6176,113 +5825,69 @@ pub(crate) fn dot_iq4_nl_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f3
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
-fn accum_iq4_nl_batch_4x_v256(
-    pw: &[*const u8; 4],
-    px_ptrs: &[*const i8],
-    scales: &[[f32; 4]],
-    b_start: usize,
-    acc_v: &mut [[f32; 16]; 4],
-) {
-    let cnt = px_ptrs.len();
-    if cnt == 0 {
-        return;
-    }
+fn dot_iq4_nl_q8_0_block_4x_v256(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px_qs: *const i8,
+) -> [i32; 4] {
+    let (o0, o1, o2, o3): (i32, i32, i32, i32);
     // SAFETY: Caller guarantees `vlenb >= 32`, `KVALUES_IQ4NL` holds 16 valid `i8` bytes,
-    // each `pw[r]` holds `IQ4_NL` nibble payloads at `+2` (`18` bytes/block), and each
-    // `px_ptrs[i]` holds 32 `i8` bytes. `max |w*x|*2 = 127*128*2 = 32512 <= i16::MAX`.
-    // Zero horizontal reductions inside the loop; `v15` keeps the LUT pinned across all blocks.
+    // each `pw*` holds 16 packed `IQ4_NL` nibble bytes, and `px_qs` holds 32 `i8` bytes.
+    // `max |w*x|*2 = 127*128*2 = 32512 <= i16::MAX`.
     unsafe {
-        let p_px = px_ptrs.as_ptr();
-        let p_sc = scales.as_ptr();
-        let rem = cnt;
-        let cur_w0 = pw[0].add(b_start * IQ4_NL_BLOCK_BYTES);
-        let cur_w1 = pw[1].add(b_start * IQ4_NL_BLOCK_BYTES);
-        let cur_w2 = pw[2].add(b_start * IQ4_NL_BLOCK_BYTES);
-        let cur_w3 = pw[3].add(b_start * IQ4_NL_BLOCK_BYTES);
         core::arch::asm!(
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
             "vsetivli zero, 16, e8, m1, ta, ma",
             "vle8.v v15, ({lut})",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vle32.v v24, ({pa0})",
-            "vle32.v v26, ({pa1})",
-            "vle32.v v28, ({pa2})",
-            "vle32.v v30, ({pa3})",
-            "2:",
-            "ld t0, 0({ppx})",
-            "addi t1, t0, 16",
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v16, (t0)",
-            "vle8.v v17, (t1)",
-            // Row 0
-            "vle8.v v5, ({w0})",
-            "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "vrgather.vv v8, v15, v6", "vrgather.vv v9, v15, v7",
-            "vwmul.vv v18, v8, v16", "vwmacc.vv v18, v9, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 0({psc})", "vfmacc.vf v24, ft0, v20",
-            // Row 1
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w1})",
-            "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "vrgather.vv v8, v15, v6", "vrgather.vv v9, v15, v7",
-            "vwmul.vv v18, v8, v16", "vwmacc.vv v18, v9, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 4({psc})", "vfmacc.vf v26, ft0, v20",
-            // Row 2
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w2})",
-            "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "vrgather.vv v8, v15, v6", "vrgather.vv v9, v15, v7",
-            "vwmul.vv v18, v8, v16", "vwmacc.vv v18, v9, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 8({psc})", "vfmacc.vf v28, ft0, v20",
-            // Row 3
-            "vsetivli zero, 16, e8, m1, ta, ma",
-            "vle8.v v5, ({w3})",
-            "vand.vi v6, v5, 15", "vsrl.vi v7, v5, 4",
-            "vrgather.vv v8, v15, v6", "vrgather.vv v9, v15, v7",
-            "vwmul.vv v18, v8, v16", "vwmacc.vv v18, v9, v17",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vsext.vf2 v20, v18", "vfcvt.f.x.v v20, v20",
-            "flw ft0, 12({psc})", "vfmacc.vf v30, ft0, v20",
-            "addi {w0}, {w0}, 18",
-            "addi {w1}, {w1}, 18",
-            "addi {w2}, {w2}, 18",
-            "addi {w3}, {w3}, 18",
-            "addi {ppx}, {ppx}, 8",
-            "addi {psc}, {psc}, 16",
-            "addi {rem}, {rem}, -1",
-            "bnez {rem}, 2b",
-            "vsetivli zero, 16, e32, m2, ta, ma",
-            "vse32.v v24, ({pa0})",
-            "vse32.v v26, ({pa1})",
-            "vse32.v v28, ({pa2})",
-            "vse32.v v30, ({pa3})",
+            "addi t0, {px}, 16",
+            "vle8.v v16, ({px})",
+            "vle8.v v17, (t0)",
+            "vle8.v v4, ({pw0})",
+            "vle8.v v5, ({pw1})",
+            "vle8.v v6, ({pw2})",
+            "vle8.v v7, ({pw3})",
+            "vand.vi v8, v4, 15", "vsrl.vi v9, v4, 4", "vrgather.vv v10, v15, v8", "vrgather.vv v11, v15, v9",
+            "vwmul.vv v20, v10, v16", "vwmacc.vv v20, v11, v17",
+            "vand.vi v8, v5, 15", "vsrl.vi v9, v5, 4", "vrgather.vv v10, v15, v8", "vrgather.vv v11, v15, v9",
+            "vwmul.vv v22, v10, v16", "vwmacc.vv v22, v11, v17",
+            "vand.vi v8, v6, 15", "vsrl.vi v9, v6, 4", "vrgather.vv v10, v15, v8", "vrgather.vv v11, v15, v9",
+            "vwmul.vv v24, v10, v16", "vwmacc.vv v24, v11, v17",
+            "vand.vi v8, v7, 15", "vsrl.vi v9, v7, 4", "vrgather.vv v10, v15, v8", "vrgather.vv v11, v15, v9",
+            "vwmul.vv v26, v10, v16", "vwmacc.vv v26, v11, v17",
+            "vsetivli zero, 16, e16, m2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v22, v0",
+            "vwredsum.vs v3, v24, v0",
+            "vwredsum.vs v8, v26, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {o0}, v1",
+            "vmv.x.s {o1}, v2",
+            "vmv.x.s {o2}, v3",
+            "vmv.x.s {o3}, v8",
             lut = in(reg) KVALUES_IQ4NL.as_ptr(),
-            w0 = inout(reg) cur_w0 => _,
-            w1 = inout(reg) cur_w1 => _,
-            w2 = inout(reg) cur_w2 => _,
-            w3 = inout(reg) cur_w3 => _,
-            ppx = inout(reg) p_px => _,
-            psc = inout(reg) p_sc => _,
-            rem = inout(reg) rem => _,
-            pa0 = in(reg) acc_v[0].as_mut_ptr(),
-            pa1 = in(reg) acc_v[1].as_mut_ptr(),
-            pa2 = in(reg) acc_v[2].as_mut_ptr(),
-            pa3 = in(reg) acc_v[3].as_mut_ptr(),
-            out("t0") _, out("t1") _,
-            out("ft0") _,
-            out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _,
-            out("v15") _, out("v16") _, out("v17") _, out("v18") _,
-            out("v20") _, out("v21") _,
+            pw0 = in(reg) pw0,
+            pw1 = in(reg) pw1,
+            pw2 = in(reg) pw2,
+            pw3 = in(reg) pw3,
+            px = in(reg) px_qs,
+            o0 = lateout(reg) o0,
+            o1 = lateout(reg) o1,
+            o2 = lateout(reg) o2,
+            o3 = lateout(reg) o3,
+            out("t0") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+            out("v15") _, out("v16") _, out("v17") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
             out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-            out("v28") _, out("v29") _, out("v30") _, out("v31") _,
-            options(nostack),
+            options(nostack, readonly),
         );
     }
+    [o0, o1, o2, o3]
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
@@ -6294,44 +5899,29 @@ fn dot_iq4_nl_q8_0_4row_v256(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
-    const K_BATCH: usize = 8;
-    let mut acc_v = [[0.0_f32; 16]; 4];
-    let mut px_ptrs = [core::ptr::null::<i8>(); K_BATCH];
-    let mut scales = [[0.0_f32; 4]; K_BATCH];
-    let pw = [
-        r0[2..].as_ptr(),
-        r1[2..].as_ptr(),
-        r2[2..].as_ptr(),
-        r3[2..].as_ptr(),
-    ];
-    let n_blks = x_blocks.len();
-    let mut base = 0_usize;
-    while base < n_blks {
-        let len = (n_blks - base).min(K_BATCH);
-        for i in 0..len {
-            let xb = &x_blocks[base + i];
-            px_ptrs[i] = xb.qs.as_ptr();
-            if xb.d == 0.0 {
-                scales[i] = [0.0; 4];
-            } else {
-                let off = (base + i) * IQ4_NL_BLOCK_BYTES;
-                scales[i] = [
-                    f16_to_f32_finite(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d,
-                    f16_to_f32_finite(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d,
-                ];
-            }
+    let mut acc = [0.0_f32; 4];
+    for (idx, xb) in x_blocks.iter().enumerate() {
+        if xb.d == 0.0 {
+            continue;
         }
-        accum_iq4_nl_batch_4x_v256(&pw, &px_ptrs[..len], &scales[..len], base, &mut acc_v);
-        base += len;
+        let off = idx * IQ4_NL_BLOCK_BYTES;
+        let dots = dot_iq4_nl_q8_0_block_4x_v256(
+            r0[off + 2..].as_ptr(),
+            r1[off + 2..].as_ptr(),
+            r2[off + 2..].as_ptr(),
+            r3[off + 2..].as_ptr(),
+            xb.qs.as_ptr(),
+        );
+        acc[0] += i32_to_f32(dots[0])
+            * (f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])) * xb.d);
+        acc[1] += i32_to_f32(dots[1])
+            * (f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])) * xb.d);
+        acc[2] += i32_to_f32(dots[2])
+            * (f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])) * xb.d);
+        acc[3] += i32_to_f32(dots[3])
+            * (f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d);
     }
-    [
-        acc_v[0].iter().sum(),
-        acc_v[1].iter().sum(),
-        acc_v[2].iter().sum(),
-        acc_v[3].iter().sum(),
-    ]
+    acc
 }
 
 #[inline]

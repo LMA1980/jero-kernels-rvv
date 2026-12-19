@@ -732,13 +732,30 @@ fn execute_q8k_gemm_chunk(
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     if quant == QuantType::Q4_K_M && m >= 4 {
         while m_start + 4 <= m {
-            for row_idx in 0..chunk_n {
+            let mut row_idx = 0_usize;
+            while row_idx + 4 <= chunk_n {
+                let mut tile = [[0.0_f32; 4]; 4];
+                for col in 0..4_usize {
+                    let base = (n_start + row_idx + col) * row_stride_bytes;
+                    let r = &raw_bytes[base..base + row_stride_bytes];
+                    let dots = dot_q4_k_q8_k_1row_4tok(r, x_all, m_start, b_per_row);
+                    for (row_vals, &d) in tile.iter_mut().zip(dots.iter()) {
+                        row_vals[col] = d;
+                    }
+                }
+                for (t, row_vals) in tile.iter().enumerate() {
+                    dst.copy_row_slice(m_start + t, row_idx, row_vals);
+                }
+                row_idx += 4;
+            }
+            while row_idx < chunk_n {
                 let base = (n_start + row_idx) * row_stride_bytes;
                 let r = &raw_bytes[base..base + row_stride_bytes];
                 let dots = dot_q4_k_q8_k_1row_4tok(r, x_all, m_start, b_per_row);
                 for (t, &val) in dots.iter().enumerate() {
                     dst.set_scalar(m_start + t, row_idx, val);
                 }
+                row_idx += 1;
             }
             m_start += 4;
         }
@@ -775,7 +792,8 @@ fn execute_q8k_gemm_chunk(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "internal helper dispatching 4-row integer Q8_0 batch products"
+    clippy::too_many_lines,
+    reason = "internal helper dispatching 4-row integer Q8_0 batch products with M-blocked tile writes"
 )]
 fn execute_q8_0_gemm_chunk(
     quant: QuantType,
@@ -812,25 +830,59 @@ fn execute_q8_0_gemm_chunk(
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     if quant == QuantType::Q4_0 && m >= 8 {
         while m_start + 8 <= m {
-            for row_idx in 0..chunk_n {
+            let mut row_idx = 0_usize;
+            while row_idx + 4 <= chunk_n {
+                let mut tile = [[0.0_f32; 4]; 8];
+                for col in 0..4_usize {
+                    let base = (n_start + row_idx + col) * row_stride_bytes;
+                    let r = &raw_bytes[base..base + row_stride_bytes];
+                    let dots = dot_q4_0_q8_0_1row_8tok(r, x_all, m_start, b_per_row);
+                    for (row_vals, &d) in tile.iter_mut().zip(dots.iter()) {
+                        row_vals[col] = d;
+                    }
+                }
+                for (t, row_vals) in tile.iter().enumerate() {
+                    dst.copy_row_slice(m_start + t, row_idx, row_vals);
+                }
+                row_idx += 4;
+            }
+            while row_idx < chunk_n {
                 let base = (n_start + row_idx) * row_stride_bytes;
                 let r = &raw_bytes[base..base + row_stride_bytes];
                 let dots = dot_q4_0_q8_0_1row_8tok(r, x_all, m_start, b_per_row);
                 for (t, &val) in dots.iter().enumerate() {
                     dst.set_scalar(m_start + t, row_idx, val);
                 }
+                row_idx += 1;
             }
             m_start += 8;
         }
     } else if quant == QuantType::Q8_0 && m >= 4 {
         while m_start + 4 <= m {
-            for row_idx in 0..chunk_n {
+            let mut row_idx = 0_usize;
+            while row_idx + 4 <= chunk_n {
+                let mut tile = [[0.0_f32; 4]; 4];
+                for col in 0..4_usize {
+                    let base = (n_start + row_idx + col) * row_stride_bytes;
+                    let r = &raw_bytes[base..base + row_stride_bytes];
+                    let dots = dot_q8_0_q8_0_1row_4tok(r, x_all, m_start, b_per_row);
+                    for (row_vals, &d) in tile.iter_mut().zip(dots.iter()) {
+                        row_vals[col] = d;
+                    }
+                }
+                for (t, row_vals) in tile.iter().enumerate() {
+                    dst.copy_row_slice(m_start + t, row_idx, row_vals);
+                }
+                row_idx += 4;
+            }
+            while row_idx < chunk_n {
                 let base = (n_start + row_idx) * row_stride_bytes;
                 let r = &raw_bytes[base..base + row_stride_bytes];
                 let dots = dot_q8_0_q8_0_1row_4tok(r, x_all, m_start, b_per_row);
                 for (t, &val) in dots.iter().enumerate() {
                     dst.set_scalar(m_start + t, row_idx, val);
                 }
+                row_idx += 1;
             }
             m_start += 4;
         }
