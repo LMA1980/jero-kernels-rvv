@@ -1894,6 +1894,273 @@ fn dot_bf16_4row_rvv(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], x: &[f32]) -> [
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row unrolled in-register RVV F16->f32 FMA inline assembly kernel eliminating 256 KiB LUT"
+)]
+fn dot_f16_4row_rvv(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], x: &[f32]) -> [f32; 4] {
+    let len = x.len();
+    if len == 0 {
+        return [0.0_f32; 4];
+    }
+    debug_assert!(r0.len() >= len * 2);
+    debug_assert!(r1.len() >= len * 2);
+    debug_assert!(r2.len() >= len * 2);
+    debug_assert!(r3.len() >= len * 2);
+
+    let unaligned = ((r0.as_ptr() as usize)
+        | (r1.as_ptr() as usize)
+        | (r2.as_ptr() as usize)
+        | (r3.as_ptr() as usize))
+        & 1
+        != 0;
+    if unaligned {
+        return dot_f16_or_bf16_4row_lut(r0, r1, r2, r3, x, f16_to_f32_finite_fast);
+    }
+
+    let px = x.as_ptr();
+    let pr0 = r0.as_ptr();
+    let pr1 = r1.as_ptr();
+    let pr2 = r2.as_ptr();
+    let pr3 = r3.as_ptr();
+    let rem = len;
+    let sign_mask = 0x8000_0000_usize;
+    let mag_mask = 0x7FFF_usize;
+    let bias_add = 0x1_C000_usize;
+    let subnorm_bound = 0x0400_usize;
+    let inf_bound = 0x7C00_usize;
+    let sub_scale = f32::from_bits(0x3380_0000);
+    let (s0, s1, s2, s3): (f32, f32, f32, f32);
+
+    // SAFETY: `r0..r3` are 2-byte aligned with `>= len * 2` bytes, `px` has `>= len` `f32`s.
+    // Exact IEEE binary16 -> f32 conversion (matching `f16_to_f32_finite`): normals add bias `112`,
+    // zero/subnormals scale `mant * 2^-24`, and `±Inf`/`NaN` clamp to `+0.0`.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vlmax}, zero, e32, m2, ta, ma",
+            "vmv.v.i v2, 0",
+            "vmv.v.i v4, 0",
+            "vmv.v.i v6, 0",
+            "vmv.v.i v8, 0",
+            "vmv.v.i v10, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e16, m1, ta, ma",
+            "vle16.v v24, ({pr0})",
+            "vle16.v v25, ({pr1})",
+            "vle16.v v26, ({pr2})",
+            "vle16.v v27, ({pr3})",
+            "vsetvli zero, {vl}, e32, m2, tu, ma",
+            "vle32.v v12, ({px})",
+            // Row 0 -> v4
+            "vzext.vf2 v14, v24",
+            "vsll.vi v16, v14, 16",
+            "vand.vx v16, v16, {sign_mask}",
+            "vand.vx v14, v14, {mag_mask}",
+            "vadd.vx v18, v14, {bias_add}",
+            "vsll.vi v18, v18, 13",
+            "vfcvt.f.xu.v v20, v14",
+            "vfmul.vf v20, v20, {sub_scale}",
+            "vmsltu.vx v0, v14, {subnorm_bound}",
+            "vmerge.vvm v18, v18, v20, v0",
+            "vor.vv v18, v18, v16",
+            "vmsltu.vx v0, v14, {inf_bound}",
+            "vmerge.vvm v18, v2, v18, v0",
+            "vfmacc.vv v4, v12, v18",
+            // Row 1 -> v6
+            "vzext.vf2 v14, v25",
+            "vsll.vi v16, v14, 16",
+            "vand.vx v16, v16, {sign_mask}",
+            "vand.vx v14, v14, {mag_mask}",
+            "vadd.vx v18, v14, {bias_add}",
+            "vsll.vi v18, v18, 13",
+            "vfcvt.f.xu.v v20, v14",
+            "vfmul.vf v20, v20, {sub_scale}",
+            "vmsltu.vx v0, v14, {subnorm_bound}",
+            "vmerge.vvm v18, v18, v20, v0",
+            "vor.vv v18, v18, v16",
+            "vmsltu.vx v0, v14, {inf_bound}",
+            "vmerge.vvm v18, v2, v18, v0",
+            "vfmacc.vv v6, v12, v18",
+            // Row 2 -> v8
+            "vzext.vf2 v14, v26",
+            "vsll.vi v16, v14, 16",
+            "vand.vx v16, v16, {sign_mask}",
+            "vand.vx v14, v14, {mag_mask}",
+            "vadd.vx v18, v14, {bias_add}",
+            "vsll.vi v18, v18, 13",
+            "vfcvt.f.xu.v v20, v14",
+            "vfmul.vf v20, v20, {sub_scale}",
+            "vmsltu.vx v0, v14, {subnorm_bound}",
+            "vmerge.vvm v18, v18, v20, v0",
+            "vor.vv v18, v18, v16",
+            "vmsltu.vx v0, v14, {inf_bound}",
+            "vmerge.vvm v18, v2, v18, v0",
+            "vfmacc.vv v8, v12, v18",
+            // Row 3 -> v10
+            "vzext.vf2 v14, v27",
+            "vsll.vi v16, v14, 16",
+            "vand.vx v16, v16, {sign_mask}",
+            "vand.vx v14, v14, {mag_mask}",
+            "vadd.vx v18, v14, {bias_add}",
+            "vsll.vi v18, v18, 13",
+            "vfcvt.f.xu.v v20, v14",
+            "vfmul.vf v20, v20, {sub_scale}",
+            "vmsltu.vx v0, v14, {subnorm_bound}",
+            "vmerge.vvm v18, v18, v20, v0",
+            "vor.vv v18, v18, v16",
+            "vmsltu.vx v0, v14, {inf_bound}",
+            "vmerge.vvm v18, v2, v18, v0",
+            "vfmacc.vv v10, v12, v18",
+            "slli t0, {vl}, 1",
+            "slli t1, {vl}, 2",
+            "add {pr0}, {pr0}, t0",
+            "add {pr1}, {pr1}, t0",
+            "add {pr2}, {pr2}, t0",
+            "add {pr3}, {pr3}, t0",
+            "add {px}, {px}, t1",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vlmax}, e32, m2, ta, ma",
+            "vfredusum.vs v12, v4, v0",
+            "vfredusum.vs v14, v6, v0",
+            "vfredusum.vs v16, v8, v0",
+            "vfredusum.vs v18, v10, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {s0}, v12",
+            "vfmv.f.s {s1}, v14",
+            "vfmv.f.s {s2}, v16",
+            "vfmv.f.s {s3}, v18",
+            px = inout(reg) px => _,
+            pr0 = inout(reg) pr0 => _,
+            pr1 = inout(reg) pr1 => _,
+            pr2 = inout(reg) pr2 => _,
+            pr3 = inout(reg) pr3 => _,
+            rem = inout(reg) rem => _,
+            sign_mask = in(reg) sign_mask,
+            mag_mask = in(reg) mag_mask,
+            bias_add = in(reg) bias_add,
+            subnorm_bound = in(reg) subnorm_bound,
+            inf_bound = in(reg) inf_bound,
+            sub_scale = in(freg) sub_scale,
+            vl = out(reg) _,
+            vlmax = out(reg) _,
+            s0 = lateout(freg) s0,
+            s1 = lateout(freg) s1,
+            s2 = lateout(freg) s2,
+            s3 = lateout(freg) s3,
+            out("t0") _,
+            out("t1") _,
+            out("v0") _,
+            out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _,
+            out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _,
+            out("v10") _, out("v11") _,
+            out("v12") _, out("v13") _,
+            out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _,
+            out("v18") _, out("v19") _,
+            out("v20") _, out("v21") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack, readonly),
+        );
+    }
+
+    [s0, s1, s2, s3]
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+fn dot_f16_row_rvv(row: &[u8], x: &[f32]) -> f32 {
+    let len = x.len();
+    if len == 0 {
+        return 0.0_f32;
+    }
+    debug_assert!(row.len() >= len * 2);
+    if (row.as_ptr() as usize) & 1 != 0 {
+        return dot_half_row_lut_rvv(row, x, f16_to_f32_finite_fast);
+    }
+
+    let px = x.as_ptr();
+    let pr = row.as_ptr();
+    let rem = len;
+    let sign_mask = 0x8000_0000_usize;
+    let mag_mask = 0x7FFF_usize;
+    let bias_add = 0x1_C000_usize;
+    let subnorm_bound = 0x0400_usize;
+    let inf_bound = 0x7C00_usize;
+    let sub_scale = f32::from_bits(0x3380_0000);
+    let sum: f32;
+
+    // SAFETY: `row` is 2-byte aligned with `>= len * 2` bytes, `px` has `>= len` `f32`s.
+    unsafe {
+        core::arch::asm!(
+            "vsetvli {vlmax}, zero, e32, m2, ta, ma",
+            "vmv.v.i v2, 0",
+            "vmv.v.i v4, 0",
+            "2:",
+            "vsetvli {vl}, {rem}, e16, m1, ta, ma",
+            "vle16.v v24, ({pr})",
+            "vsetvli zero, {vl}, e32, m2, tu, ma",
+            "vle32.v v12, ({px})",
+            "vzext.vf2 v14, v24",
+            "vsll.vi v16, v14, 16",
+            "vand.vx v16, v16, {sign_mask}",
+            "vand.vx v14, v14, {mag_mask}",
+            "vadd.vx v18, v14, {bias_add}",
+            "vsll.vi v18, v18, 13",
+            "vfcvt.f.xu.v v20, v14",
+            "vfmul.vf v20, v20, {sub_scale}",
+            "vmsltu.vx v0, v14, {subnorm_bound}",
+            "vmerge.vvm v18, v18, v20, v0",
+            "vor.vv v18, v18, v16",
+            "vmsltu.vx v0, v14, {inf_bound}",
+            "vmerge.vvm v18, v2, v18, v0",
+            "vfmacc.vv v4, v12, v18",
+            "slli t0, {vl}, 1",
+            "slli t1, {vl}, 2",
+            "add {pr}, {pr}, t0",
+            "add {px}, {px}, t1",
+            "sub {rem}, {rem}, {vl}",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vlmax}, e32, m2, ta, ma",
+            "vfredusum.vs v12, v4, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vfmv.f.s {sum}, v12",
+            px = inout(reg) px => _,
+            pr = inout(reg) pr => _,
+            rem = inout(reg) rem => _,
+            sign_mask = in(reg) sign_mask,
+            mag_mask = in(reg) mag_mask,
+            bias_add = in(reg) bias_add,
+            subnorm_bound = in(reg) subnorm_bound,
+            inf_bound = in(reg) inf_bound,
+            sub_scale = in(freg) sub_scale,
+            vl = out(reg) _,
+            vlmax = out(reg) _,
+            sum = lateout(freg) sum,
+            out("t0") _,
+            out("t1") _,
+            out("v0") _,
+            out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _,
+            out("v12") _, out("v13") _,
+            out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _,
+            out("v18") _, out("v19") _,
+            out("v20") _, out("v21") _,
+            out("v24") _,
+            options(nostack, readonly),
+        );
+    }
+
+    sum
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
 fn dot_f16_or_bf16_4row_lut(
     r0: &[u8],
     r1: &[u8],
@@ -2047,7 +2314,6 @@ pub fn vec_dot_f16_rvv(
 ) -> Result<(), K3Error> {
     let (rows, cols) =
         validate_half_dimensions(QuantType::F16, output.len(), weights, input.len())?;
-    let _ = f16_lut();
     let raw_bytes = weights.as_bytes();
     let stride_bytes = cols * 2;
 
@@ -2060,21 +2326,19 @@ pub fn vec_dot_f16_rvv(
             let o1 = (r + 1) * stride_bytes;
             let o2 = (r + 2) * stride_bytes;
             let o3 = (r + 3) * stride_bytes;
-            let vals = dot_f16_or_bf16_4row_lut(
+            let vals = dot_f16_4row_rvv(
                 &raw[o0..o0 + stride_bytes],
                 &raw[o1..o1 + stride_bytes],
                 &raw[o2..o2 + stride_bytes],
                 &raw[o3..o3 + stride_bytes],
                 input,
-                f16_to_f32_finite_fast,
             );
             out_chunk[r..r + 4].copy_from_slice(&vals);
             r += 4;
         }
         while r < n_rows {
             let off = r * stride_bytes;
-            out_chunk[r] =
-                dot_half_row_lut_rvv(&raw[off..off + stride_bytes], input, f16_to_f32_finite_fast);
+            out_chunk[r] = dot_f16_row_rvv(&raw[off..off + stride_bytes], input);
             r += 1;
         }
     });
