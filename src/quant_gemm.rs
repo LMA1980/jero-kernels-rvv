@@ -47,6 +47,8 @@ use crate::quant_q8::{
     gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_tq1_0_q8_k, gemv_tq2_0_q8_k,
     quantize_row_q8_0, quantize_row_q8_k,
 };
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+use crate::quant_q8::{dot_q4_0_q8_0_1row_8tok, dot_q4_k_q8_k_1row_4tok, dot_q8_0_q8_0_1row_4tok};
 #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
 use crate::repack::{Aligned128, QuantizedActQ8};
 
@@ -569,7 +571,7 @@ pub fn matmul_prequant_q8_parallel(
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
-        if (m >= 4 || (m >= 2 && crate::ime::has_ime())) && quant_uses_q8k(quant).is_some() {
+        if m >= 2 && crate::ime::has_ime() && quant_uses_q8k(quant).is_some() {
             let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
             return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
                 execute_ime_gemm_chunk_dst(
@@ -704,6 +706,7 @@ fn execute_q8k_gemm_chunk(
     x_all: &[BlockQ8K],
     dst: &mut GemmDst<'_>,
 ) {
+    const M_TILE: usize = 8;
     type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8K]) -> [f32; 4];
     type Fn1 = fn(&[u8], &[BlockQ8K]) -> f32;
     let (k4, k1): (Fn4, Fn1) = match quant {
@@ -725,28 +728,48 @@ fn execute_q8k_gemm_chunk(
         _ => unreachable!("handled by quant_uses_q8k"),
     };
 
-    let mut row_idx = 0_usize;
-    while row_idx + 4 <= chunk_n {
-        let base = (n_start + row_idx) * row_stride_bytes;
-        let r0 = &raw_bytes[base..base + row_stride_bytes];
-        let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
-        let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
-        let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
-        for tok in 0..m {
-            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            let dots = k4(r0, r1, r2, r3, x_tok);
-            dst.copy_row_slice(tok, row_idx, &dots);
+    let mut m_start = 0_usize;
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if quant == QuantType::Q4_K_M && m >= 4 {
+        while m_start + 4 <= m {
+            for row_idx in 0..chunk_n {
+                let base = (n_start + row_idx) * row_stride_bytes;
+                let r = &raw_bytes[base..base + row_stride_bytes];
+                let dots = dot_q4_k_q8_k_1row_4tok(r, x_all, m_start, b_per_row);
+                for (t, &val) in dots.iter().enumerate() {
+                    dst.set_scalar(m_start + t, row_idx, val);
+                }
+            }
+            m_start += 4;
         }
-        row_idx += 4;
     }
-    while row_idx < chunk_n {
-        let base = (n_start + row_idx) * row_stride_bytes;
-        let r = &raw_bytes[base..base + row_stride_bytes];
-        for tok in 0..m {
-            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            dst.set_scalar(tok, row_idx, k1(r, x_tok));
+
+    while m_start < m {
+        let m_end = (m_start + M_TILE).min(m);
+        let mut row_idx = 0_usize;
+        while row_idx + 4 <= chunk_n {
+            let base = (n_start + row_idx) * row_stride_bytes;
+            let r0 = &raw_bytes[base..base + row_stride_bytes];
+            let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+            let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+            let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+            for tok in m_start..m_end {
+                let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+                let dots = k4(r0, r1, r2, r3, x_tok);
+                dst.copy_row_slice(tok, row_idx, &dots);
+            }
+            row_idx += 4;
         }
-        row_idx += 1;
+        while row_idx < chunk_n {
+            let base = (n_start + row_idx) * row_stride_bytes;
+            let r = &raw_bytes[base..base + row_stride_bytes];
+            for tok in m_start..m_end {
+                let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+                dst.set_scalar(tok, row_idx, k1(r, x_tok));
+            }
+            row_idx += 1;
+        }
+        m_start = m_end;
     }
 }
 
@@ -766,6 +789,7 @@ fn execute_q8_0_gemm_chunk(
     x_all: &[BlockQ8_0],
     dst: &mut GemmDst<'_>,
 ) {
+    const M_TILE: usize = 8;
     type Fn4 = fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8_0]) -> [f32; 4];
     type Fn1 = fn(&[u8], &[BlockQ8_0]) -> f32;
     let (k4, k1): (Fn4, Fn1) = match quant {
@@ -784,33 +808,65 @@ fn execute_q8_0_gemm_chunk(
     } else {
         1.0
     };
-    let mut row_idx = 0_usize;
-    while row_idx + 4 <= chunk_n {
-        let base = (n_start + row_idx) * row_stride_bytes;
-        let r0 = &raw_bytes[base..base + row_stride_bytes];
-        let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
-        let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
-        let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
-        for tok in 0..m {
-            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            let mut dots = k4(r0, r1, r2, r3, x_tok);
-            if (scale_mul - 1.0).abs() > f32::EPSILON {
-                for v in &mut dots {
-                    *v *= scale_mul;
+    let mut m_start = 0_usize;
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if quant == QuantType::Q4_0 && m >= 8 {
+        while m_start + 8 <= m {
+            for row_idx in 0..chunk_n {
+                let base = (n_start + row_idx) * row_stride_bytes;
+                let r = &raw_bytes[base..base + row_stride_bytes];
+                let dots = dot_q4_0_q8_0_1row_8tok(r, x_all, m_start, b_per_row);
+                for (t, &val) in dots.iter().enumerate() {
+                    dst.set_scalar(m_start + t, row_idx, val);
                 }
             }
-            dst.copy_row_slice(tok, row_idx, &dots);
+            m_start += 8;
         }
-        row_idx += 4;
+    } else if quant == QuantType::Q8_0 && m >= 4 {
+        while m_start + 4 <= m {
+            for row_idx in 0..chunk_n {
+                let base = (n_start + row_idx) * row_stride_bytes;
+                let r = &raw_bytes[base..base + row_stride_bytes];
+                let dots = dot_q8_0_q8_0_1row_4tok(r, x_all, m_start, b_per_row);
+                for (t, &val) in dots.iter().enumerate() {
+                    dst.set_scalar(m_start + t, row_idx, val);
+                }
+            }
+            m_start += 4;
+        }
     }
-    while row_idx < chunk_n {
-        let base = (n_start + row_idx) * row_stride_bytes;
-        let r = &raw_bytes[base..base + row_stride_bytes];
-        for tok in 0..m {
-            let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
-            dst.set_scalar(tok, row_idx, k1(r, x_tok) * scale_mul);
+
+    while m_start < m {
+        let m_end = (m_start + M_TILE).min(m);
+        let mut row_idx = 0_usize;
+        while row_idx + 4 <= chunk_n {
+            let base = (n_start + row_idx) * row_stride_bytes;
+            let r0 = &raw_bytes[base..base + row_stride_bytes];
+            let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+            let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+            let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+            for tok in m_start..m_end {
+                let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+                let mut dots = k4(r0, r1, r2, r3, x_tok);
+                if (scale_mul - 1.0).abs() > f32::EPSILON {
+                    for v in &mut dots {
+                        *v *= scale_mul;
+                    }
+                }
+                dst.copy_row_slice(tok, row_idx, &dots);
+            }
+            row_idx += 4;
         }
-        row_idx += 1;
+        while row_idx < chunk_n {
+            let base = (n_start + row_idx) * row_stride_bytes;
+            let r = &raw_bytes[base..base + row_stride_bytes];
+            for tok in m_start..m_end {
+                let x_tok = &x_all[tok * b_per_row..(tok + 1) * b_per_row];
+                dst.set_scalar(tok, row_idx, k1(r, x_tok) * scale_mul);
+            }
+            row_idx += 1;
+        }
+        m_start = m_end;
     }
 }
 
@@ -864,12 +920,39 @@ pub(crate) fn unpack_super_block_to_ime_tiles(
             match quant {
                 QuantType::Q4_0 => {
                     let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
-                    for l in 0..16 {
-                        let b = blk[2 + l];
-                        q_i8[l] = i8::from_ne_bytes([b & 0x0f]) - 8;
-                        q_i8[16 + l] = i8::from_ne_bytes([b >> 4]) - 8;
+                    #[cfg(all(target_arch = "riscv64", not(miri)))]
+                    {
+                        let (lo_sl, hi_sl) = b_tiles[chunk_base..chunk_base + 2].split_at_mut(1);
+                        let dst0 = Aligned128::slice_as_i8_mut(&mut lo_sl[..1]);
+                        let dst1 = Aligned128::slice_as_i8_mut(&mut hi_sl[..1]);
+                        // SAFETY: `blk[2..18]` holds 16 readable bytes; `dst0`/`dst1` hold 16 writable `i8`s at `j * 16`.
+                        unsafe {
+                            core::arch::asm!(
+                                "vsetivli zero, 16, e8, m1, ta, ma",
+                                "vle8.v v2, ({ps})",
+                                "vand.vi v3, v2, 15",
+                                "vadd.vi v3, v3, -8",
+                                "vsrl.vi v4, v2, 4",
+                                "vadd.vi v4, v4, -8",
+                                "vse8.v v3, ({pd0})",
+                                "vse8.v v4, ({pd1})",
+                                ps = in(reg) blk[2..].as_ptr(),
+                                pd0 = in(reg) dst0[j * TILE_K..].as_mut_ptr(),
+                                pd1 = in(reg) dst1[j * TILE_K..].as_mut_ptr(),
+                                out("v2") _, out("v3") _, out("v4") _,
+                                options(nostack),
+                            );
+                        }
                     }
-                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    #[cfg(any(not(target_arch = "riscv64"), miri))]
+                    {
+                        for l in 0..16 {
+                            let b = blk[2 + l];
+                            q_i8[l] = i8::from_ne_bytes([b & 0x0f]) - 8;
+                            q_i8[16 + l] = i8::from_ne_bytes([b >> 4]) - 8;
+                        }
+                        fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    }
                     w_scales16[chunk_base][j] = d;
                     w_scales16[chunk_base + 1][j] = d;
                 }
@@ -939,17 +1022,61 @@ pub(crate) fn unpack_super_block_to_ime_tiles(
                     let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
                     let dmin = f16_to_f32_finite(u16::from_le_bytes([blk[2], blk[3]]));
                     let (sc, mn) = crate::quant_q8::unpack_q4_q5_k_scales_mins(&blk[4..16]);
-                    for ch in 0..4 {
-                        let q_slice = &blk[16 + ch * 32..48 + ch * 32];
-                        for l in 0..32 {
-                            q_i8[ch * 64 + l] = i8::from_ne_bytes([q_slice[l] & 0x0f]);
-                            q_i8[ch * 64 + 32 + l] = i8::from_ne_bytes([q_slice[l] >> 4]);
+                    #[cfg(all(target_arch = "riscv64", not(miri)))]
+                    {
+                        for ch in 0..4 {
+                            let q_slice = &blk[16 + ch * 32..48 + ch * 32];
+                            let c0 = ch * 4;
+                            let (t0, rest) = b_tiles[c0..c0 + 4].split_at_mut(1);
+                            let (t1, rest) = rest.split_at_mut(1);
+                            let (t2, t3) = rest.split_at_mut(1);
+                            let d0 = Aligned128::slice_as_i8_mut(t0);
+                            let d1 = Aligned128::slice_as_i8_mut(t1);
+                            let d2 = Aligned128::slice_as_i8_mut(t2);
+                            let d3 = Aligned128::slice_as_i8_mut(t3);
+                            // SAFETY: `q_slice` holds 32 readable bytes; `d0..d3` hold 16 writable `i8`s at `j * 16`.
+                            unsafe {
+                                core::arch::asm!(
+                                    "vsetivli zero, 16, e8, m1, ta, ma",
+                                    "vle8.v v2, ({ps0})",
+                                    "vand.vi v3, v2, 15", "vsrl.vi v4, v2, 4",
+                                    "vse8.v v3, ({pd0})", "vse8.v v4, ({pd2})",
+                                    "vle8.v v2, ({ps1})",
+                                    "vand.vi v3, v2, 15", "vsrl.vi v4, v2, 4",
+                                    "vse8.v v3, ({pd1})", "vse8.v v4, ({pd3})",
+                                    ps0 = in(reg) q_slice.as_ptr(),
+                                    ps1 = in(reg) q_slice[16..].as_ptr(),
+                                    pd0 = in(reg) d0[j * TILE_K..].as_mut_ptr(),
+                                    pd1 = in(reg) d1[j * TILE_K..].as_mut_ptr(),
+                                    pd2 = in(reg) d2[j * TILE_K..].as_mut_ptr(),
+                                    pd3 = in(reg) d3[j * TILE_K..].as_mut_ptr(),
+                                    out("v2") _, out("v3") _, out("v4") _,
+                                    options(nostack),
+                                );
+                            }
+                        }
+                    }
+                    #[cfg(any(not(target_arch = "riscv64"), miri))]
+                    {
+                        for ch in 0..4 {
+                            let q_slice = &blk[16 + ch * 32..48 + ch * 32];
+                            for l in 0..32 {
+                                q_i8[ch * 64 + l] = i8::from_ne_bytes([q_slice[l] & 0x0f]);
+                                q_i8[ch * 64 + 32 + l] = i8::from_ne_bytes([q_slice[l] >> 4]);
+                            }
+                        }
+                        for sb32 in 0..8 {
+                            fill_row_chunks_2(
+                                &q_i8[sb32 * 32..sb32 * 32 + 32],
+                                j,
+                                sb32 * 2,
+                                b_tiles,
+                            );
                         }
                     }
                     for sb32 in 0..8 {
                         let dl = d * f32::from(sc[sb32]);
                         let ml = dmin * f32::from(mn[sb32]);
-                        fill_row_chunks_2(&q_i8[sb32 * 32..sb32 * 32 + 32], j, sb32 * 2, b_tiles);
                         w_scales16[sb32 * 2][j] = dl;
                         w_scales16[sb32 * 2 + 1][j] = dl;
                         w_mins16[sb32 * 2][j] = ml;
@@ -1257,6 +1384,107 @@ fn tile_vec_bits_eq(a: &[f32; TILE_N], b: &[f32; TILE_N]) -> bool {
         .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fuses A100 smt.vmadot and VLEN=1024 RVV post-scaling with zero c_i32 round-trip"
+)]
+unsafe fn ime_dot_and_postscale_rvv(
+    a_ptr: *const i8,
+    b_ptr: *const i8,
+    k_pair: usize,
+    active_m: usize,
+    r_rem: usize,
+    has_min: bool,
+    w_sc_ptr: *const f32,
+    w_mn_ptr: *const f32,
+    x_sc_ptr: *const f32,
+    x_sum_ptr: *const f32,
+    acc_ptr: *mut f32,
+) {
+    if k_pair == 0 || active_m == 0 || r_rem == 0 {
+        return;
+    }
+    let has_min_flag = usize::from(has_min);
+    // SAFETY: Caller guarantees `crate::ime::has_ime()` is true on this executing thread
+    // (`vlenb == 128`, `XSMTVDotII`), `a_ptr`/`b_ptr` hold `k_pair * 128` readable bytes,
+    // `w_sc_ptr`/`w_mn_ptr` hold `r_rem` readable `f32`s, `x_sc_ptr`/`x_sum_ptr` hold `active_m`
+    // readable `f32`s (when `has_min`), and `acc_ptr` holds `active_m * TILE_N` writable `f32`s.
+    // `vslidedown.vi v2, v2, 8` with `vd == vs2` is legal in RVV 1.0.
+    unsafe {
+        let pa = a_ptr;
+        let pb = b_ptr;
+        let n = k_pair;
+        let m_rem = active_m;
+        let px_sc = x_sc_ptr;
+        let px_sum = x_sum_ptr;
+        let p_acc = acc_ptr;
+        core::arch::asm!(
+            "li t0, 64",
+            "vsetvli zero, t0, e32, m2, ta, ma",
+            "vmv.v.i v0, 0",
+            "li t0, 128",
+            "vsetvli zero, t0, e8, m1, ta, ma",
+            "2:",
+            "vle8.v v8, ({pa})",
+            "vle8.v v16, ({pb})",
+            ".word 0xe304302b",
+            "addi {pa}, {pa}, 128",
+            "addi {pb}, {pb}, 128",
+            "addi {n}, {n}, -1",
+            "bnez {n}, 2b",
+            "li t0, 64",
+            "vsetvli zero, t0, e32, m2, ta, ma",
+            "vfcvt.f.x.v v2, v0",
+            "vsetvli zero, {rrem}, e32, m1, ta, ma",
+            "vle32.v v4, ({pwsc})",
+            "beqz {hmin}, 3f",
+            "vle32.v v5, ({pwmn})",
+            "3:",
+            "4:",
+            "flw ft0, 0({pxsc})",
+            "vsetvli zero, {rrem}, e32, m1, ta, ma",
+            "vle32.v v7, ({pacc})",
+            "vfmul.vf v6, v4, ft0",
+            "vfmacc.vv v7, v6, v2",
+            "beqz {hmin}, 5f",
+            "flw ft1, 0({pxsum})",
+            "vfnmacc.vf v7, ft1, v5",
+            "addi {pxsum}, {pxsum}, 4",
+            "5:",
+            "vse32.v v7, ({pacc})",
+            "addi {pxsc}, {pxsc}, 4",
+            "addi {pacc}, {pacc}, 32",
+            "addi {mrem}, {mrem}, -1",
+            "beqz {mrem}, 6f",
+            "li t0, 64",
+            "vsetvli zero, t0, e32, m2, ta, ma",
+            "vslidedown.vi v2, v2, 8",
+            "j 4b",
+            "6:",
+            pa = inout(reg) pa => _,
+            pb = inout(reg) pb => _,
+            n = inout(reg) n => _,
+            mrem = inout(reg) m_rem => _,
+            rrem = in(reg) r_rem,
+            hmin = in(reg) has_min_flag,
+            pwsc = in(reg) w_sc_ptr,
+            pwmn = in(reg) w_mn_ptr,
+            pxsc = inout(reg) px_sc => _,
+            pxsum = inout(reg) px_sum => _,
+            pacc = inout(reg) p_acc => _,
+            out("t0") _,
+            out("ft0") _,
+            out("ft1") _,
+            out("v0") _, out("v1") _,
+            out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v16") _,
+            options(nostack),
+        );
+    }
+}
+
 #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
 #[expect(
     clippy::too_many_arguments,
@@ -1285,7 +1513,11 @@ fn execute_ime_gemm_chunk_dst(
     let mut b_tiles = [Aligned128::zeroed(); IME_CHUNKS_PER_SUPER];
     let mut w_scales16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
     let mut w_mins16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
     let mut c_i32 = [0_i32; TILE_C];
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    let mut c_i32 = [0_i32; TILE_C];
+    let mut sums_tmp = [0.0_f32; TILE_M];
     let mut local_acc = vec![0.0_f32; m * TILE_N];
 
     let mut row_off = 0_usize;
@@ -1324,37 +1556,67 @@ fn execute_ime_gemm_chunk_dst(
                         && (!has_min || tile_vec_bits_eq(&w_mins16[ci], &w_mins16[ci + 1]));
                     let k_pair = if pair_fuse { 2 } else { 1 };
                     let a_idx = mt * k_chunks_total + g_chunk;
+                    let b32 = g_chunk / 2;
+                    let sc_base = (mt * k_blocks32 + b32) * TILE_M;
+                    let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
 
                     #[cfg(all(target_arch = "riscv64", not(miri)))]
                     if crate::ime::has_ime() {
                         let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
                         let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
-                        // SAFETY: `a_sl`/`b_sl` hold `k_pair` contiguous `128B` (`8x16`) tiles
-                        // with full `k_pair * 128` slice provenance, and `has_ime()` is verified on
-                        // this executing worker thread immediately prior to `smt.vmadot`.
+                        let sum_ptr = if has_min {
+                            if pair_fuse {
+                                for i in 0..active_m {
+                                    sums_tmp[i] = x_sums_16[sum16_base + i]
+                                        + x_sums_16[sum16_base + TILE_M + i];
+                                }
+                                sums_tmp.as_ptr()
+                            } else {
+                                x_sums_16[sum16_base..].as_ptr()
+                            }
+                        } else {
+                            x_scales[sc_base..].as_ptr()
+                        };
+                        let mn_ptr = if has_min {
+                            w_mins16[ci].as_ptr()
+                        } else {
+                            w_scales16[ci].as_ptr()
+                        };
+                        // SAFETY: `a_sl`/`b_sl` hold `k_pair` contiguous `128B` tiles, `has_ime()`
+                        // is verified immediately prior on this executing thread, and `local_acc`
+                        // holds `active_m * TILE_N` writable `f32`s starting at `mt * TILE_M * TILE_N`.
                         unsafe {
-                            crate::ime::tile_dot_ime(
+                            ime_dot_and_postscale_rvv(
                                 a_sl.as_ptr(),
                                 b_sl.as_ptr(),
                                 k_pair,
-                                c_i32.as_mut_ptr(),
+                                active_m,
+                                r_rem,
+                                has_min,
+                                w_scales16[ci].as_ptr(),
+                                mn_ptr,
+                                x_scales[sc_base..].as_ptr(),
+                                sum_ptr,
+                                local_acc[mt * TILE_M * TILE_N..].as_mut_ptr(),
                             );
                         }
-                    } else {
+                        ci += k_pair;
+                        continue;
+                    }
+                    #[cfg(all(target_arch = "riscv64", not(miri)))]
+                    {
                         let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
                         let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
                         crate::ime::tile_dot_rvv_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
                     }
                     #[cfg(any(not(target_arch = "riscv64"), miri))]
                     {
+                        let _ = &mut sums_tmp;
                         let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
                         let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
                         crate::ime::tile_dot_scalar_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
                     }
 
-                    let b32 = g_chunk / 2;
-                    let sc_base = (mt * k_blocks32 + b32) * TILE_M;
-                    let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
                     for i in 0..active_m {
                         let a_sc = x_scales[sc_base + i];
                         let a_sum = if has_min {
