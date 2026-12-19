@@ -2356,7 +2356,7 @@ pub(crate) fn validate_quant_matvec_dimensions(
 }
 
 #[inline]
-fn dot_f32_dispatch(a: &[f32], b: &[f32]) -> f32 {
+pub(crate) fn dot_f32_dispatch(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         dot_product_f32_rvv(a, b)
@@ -2926,7 +2926,7 @@ fn dequantize_packed_blocks<const BLOCK_ELEMS: usize, const BLOCK_BYTES: usize>(
     clippy::too_many_lines,
     reason = "single exhaustive dispatch table across all 17 supported QuantType formats"
 )]
-fn dequantize_packed_row_bytes(
+pub(crate) fn dequantize_packed_row_bytes(
     tensor_name: &str,
     quant: QuantType,
     row_bytes: &[u8],
@@ -3036,6 +3036,38 @@ fn dequantize_packed_row_bytes(
         QuantType::I2_S => {
             dequantize_i2_s_row_with_scale(row_bytes, i2_s_scale, out)?;
         }
+        QuantType::IQ2_XXS => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ2_XXS_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq2_xxs_block)?,
+        QuantType::IQ2_XS => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ2_XS_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq2_xs_block)?,
+        QuantType::IQ2_S => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ2_S_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq2_s_block)?,
+        QuantType::IQ3_XXS => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ3_XXS_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq3_xxs_block)?,
+        QuantType::IQ3_S => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ3_S_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq3_s_block)?,
+        QuantType::IQ1_S => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ1_S_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq1_s_block)?,
+        QuantType::IQ1_M => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ1_M_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq1_m_block)?,
+        QuantType::IQ4_XS => dequantize_packed_blocks::<
+            { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
+            { crate::quant_iq::IQ4_XS_BLOCK_BYTES },
+        >(row_bytes, out, crate::quant_iq::dequantize_iq4_xs_block)?,
         QuantType::Q8_1 | QuantType::MXFP4 => {
             let _ = n_cols;
             return Err(K3Error::unsupported_tensor_quant(
@@ -3311,26 +3343,6 @@ where
     compute_n_tile(0, n, output)
 }
 
-fn validate_matmul_shapes(
-    name: &str,
-    output_len: usize,
-    inputs_len: usize,
-    m: usize,
-) -> Result<(usize, usize), K3Error> {
-    if m == 0 || inputs_len == 0 || output_len == 0 || inputs_len % m != 0 || output_len % m != 0 {
-        return Err(K3Error::TensorBoundsError {
-            tensor_name: name.to_owned(),
-            offset: 0,
-            byte_len: output_len * size_of::<f32>(),
-            buffer_len: inputs_len * size_of::<f32>(),
-            reason: format!(
-                "{name}: invalid batch m={m}, output len={output_len}, inputs len={inputs_len}"
-            ),
-        });
-    }
-    Ok((output_len / m, inputs_len / m))
-}
-
 /// Computes batched prefill `F32` matrix multiplication `[M, K] x [N, K]^T -> [M, N]` tiling
 /// up to `8` tokens x `4` weight rows in L1 cache and parallelizing `N`-tiles via `rayon`.
 ///
@@ -3442,104 +3454,8 @@ pub fn matmul_quant_parallel(
     inputs: &[f32],
     m: usize,
 ) -> Result<(), K3Error> {
-    let quant = weights.quant();
-    if matches!(quant, QuantType::Q8_1 | QuantType::MXFP4) {
-        return Err(K3Error::unsupported_tensor_quant(
-            "matmul",
-            weights.name(),
-            quant,
-        ));
-    }
-    let (n, k) = validate_matmul_shapes("matmul_quant_parallel", output.len(), inputs.len(), m)?;
-    let (rows, cols) = validate_quant_matvec_dimensions(quant, n, weights, k)?;
-    debug_assert_eq!(rows, n);
-    debug_assert_eq!(cols, k);
-
-    if m == 1 {
-        match quant {
-            QuantType::F16 => return vec_dot_f16(output, weights, inputs),
-            QuantType::BF16 => return vec_dot_bf16(output, weights, inputs),
-            QuantType::I2_S => return vec_dot_i2_s(output, weights, inputs),
-            _ => {}
-        }
-    }
-
-    let raw_bytes = weights.as_bytes();
-    let block_elems = quant.block_elements();
-    let block_bytes = quant.block_bytes();
-    let row_stride_bytes = (k / block_elems) * block_bytes;
-    let payload_bytes = n * row_stride_bytes;
-    let i2_s_scale = if quant == QuantType::I2_S {
-        read_i2_s_trailer_scale(&raw_bytes[payload_bytes..])
-    } else {
-        1.0_f32
-    };
-    #[cfg(not(miri))]
-    if quant == QuantType::F16 {
-        let _ = f16_lut();
-    }
-    if quant == QuantType::I2_S && i2_s_scale == 0.0 {
-        output.fill(0.0);
-        return Ok(());
-    }
-
-    dispatch_gemm_n_chunks(output, m, n, 64, |n_start, chunk_n, dst| {
-        let mut w_tile = [[0.0_f32; GEMM_K_TILE]; 4];
-        let mut m_start = 0_usize;
-        while m_start < m {
-            let m_tile = (m - m_start).min(GEMM_M_TILE);
-            let mut row_idx = 0_usize;
-            while row_idx < chunk_n {
-                let r_rem = (chunk_n - row_idx).min(4);
-                let mut acc = [[0.0_f32; 4]; GEMM_M_TILE];
-                let mut col = 0_usize;
-                while col < k {
-                    let c_len = (k - col).min(GEMM_K_TILE);
-                    let c_blk_off = (col / block_elems) * block_bytes;
-                    let c_bytes = (c_len / block_elems) * block_bytes;
-                    for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
-                        let row_off = (n_start + row_idx + j) * row_stride_bytes + c_blk_off;
-                        dequantize_packed_row_bytes(
-                            weights.name(),
-                            quant,
-                            &raw_bytes[row_off..row_off + c_bytes],
-                            c_len,
-                            i2_s_scale,
-                            &mut w_slot[..c_len],
-                        )?;
-                    }
-                    for (tok, row_acc) in acc.iter_mut().enumerate().take(m_tile) {
-                        let x_off = (m_start + tok) * k + col;
-                        let x_slice = &inputs[x_off..x_off + c_len];
-                        if r_rem == 4 {
-                            let dots = dot_f32_4row_dispatch(
-                                &w_tile[0][..c_len],
-                                &w_tile[1][..c_len],
-                                &w_tile[2][..c_len],
-                                &w_tile[3][..c_len],
-                                x_slice,
-                            );
-                            for j in 0..4 {
-                                row_acc[j] += dots[j];
-                            }
-                        } else {
-                            for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
-                                row_acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
-                            }
-                        }
-                    }
-                    col += c_len;
-                }
-                for (tok, row_acc) in acc.iter().enumerate().take(m_tile) {
-                    let dst_off = (m_start + tok) * chunk_n + row_idx;
-                    dst[dst_off..dst_off + r_rem].copy_from_slice(&row_acc[..r_rem]);
-                }
-                row_idx += r_rem;
-            }
-            m_start += m_tile;
-        }
-        Ok(())
-    })
+    let mut prequant = crate::quant_gemm::PreQuantizedInput::new();
+    crate::quant_gemm::matmul_prequant_q8_parallel(output, weights, inputs, &mut prequant, m)
 }
 
 #[cfg(test)]
@@ -4257,8 +4173,13 @@ mod tests {
                     let expected =
                         dot_product_f32_scalar(&row_buf, &inputs[tok * k..(tok + 1) * k]);
                     let got = out[tok * n + row];
+                    let tol = if quant == QuantType::I2_S {
+                        expected.abs().max(1.0) * 0.03
+                    } else {
+                        1e-4
+                    };
                     assert!(
-                        (got - expected).abs() <= 1e-4,
+                        (got - expected).abs() <= tol,
                         "{quant:?} matmul tok={tok} row={row} got={got} expected={expected}"
                     );
                 }

@@ -121,7 +121,7 @@ pub fn swiglu_f32_scalar(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<()
 ///
 /// Panics if `gate.len()`, `up.len()`, and `out.len()` do not all match.
 #[cfg(all(target_arch = "riscv64", not(miri)))]
-#[allow(unused_assignments)]
+#[allow(unused_assignments, clippy::too_many_lines)]
 pub unsafe fn swiglu_f32_rvv(gate: &[f32], up: &[f32], out: &mut [f32]) {
     assert_eq!(gate.len(), up.len(), "swiglu_f32_rvv: gate/up len mismatch");
     assert_eq!(

@@ -384,8 +384,17 @@ fn build_synthetic_quant_tensor(quant: QuantType, rows: usize, cols: usize, seed
             }
             raw
         }
-        QuantType::Q8_1 | QuantType::MXFP4 => {
-            unreachable!("{quant:?} is tested fail-closed outside synthetic GEMM")
+        QuantType::Q8_1
+        | QuantType::MXFP4
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
+            unreachable!("{quant:?} is tested outside synthetic repack helper")
         }
     }
 }
@@ -596,7 +605,18 @@ fn oracle_dequantize_matrix(quant: QuantType, raw: &[u8], rows: usize, cols: usi
                     .unwrap();
             }
         }
-        QuantType::TQ1_0 | QuantType::TQ2_0 | QuantType::Q8_1 | QuantType::MXFP4 => {
+        QuantType::TQ1_0
+        | QuantType::TQ2_0
+        | QuantType::Q8_1
+        | QuantType::MXFP4
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => {
             unreachable!("handled outside oracle matrix dequantizer")
         }
     }
