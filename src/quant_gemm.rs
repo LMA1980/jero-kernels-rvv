@@ -1513,9 +1513,6 @@ fn execute_ime_gemm_chunk_dst(
     let mut b_tiles = [Aligned128::zeroed(); IME_CHUNKS_PER_SUPER];
     let mut w_scales16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
     let mut w_mins16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
-    let mut c_i32 = [0_i32; TILE_C];
-    #[cfg(all(target_arch = "riscv64", not(miri)))]
     let mut c_i32 = [0_i32; TILE_C];
     let mut sums_tmp = [0.0_f32; TILE_M];
     let mut local_acc = vec![0.0_f32; m * TILE_N];
