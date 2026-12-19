@@ -488,6 +488,129 @@ fn sum8_i8(x: &[i8]) -> i32 {
         + i32::from(x[7])
 }
 
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn dot_iq_scaled32_block_v256(q: &[i8; 256], x: &[i8; 256], scales: &[i32; 8]) -> i32 {
+    let out: i32;
+    // SAFETY: Caller guarantees `vlenb >= 32`, `q`/`x` hold 256 `i8` bytes (`8 x 32`), and
+    // `scales` holds 8 `i32` values. Accumulates `sc * q * x` in `v16..v19` (`e32,m4`) with
+    // zero inner reductions and executes exactly one `vredsum.vs` per 256-element block.
+    unsafe {
+        let pq = q.as_ptr();
+        let px = x.as_ptr();
+        let ps = scales.as_ptr();
+        let rem = 8_usize;
+        core::arch::asm!(
+            "vsetvli zero, {vl32}, e32, m4, ta, ma",
+            "vmv.v.i v16, 0",
+            "2:",
+            "vsetvli zero, {vl32}, e8, m1, ta, ma",
+            "vle8.v v2, ({pq})",
+            "vle8.v v3, ({px})",
+            "vwmul.vv v4, v2, v3",
+            "lw t0, 0({ps})",
+            "vsetvli zero, {vl32}, e16, m2, ta, ma",
+            "vwmacc.vx v16, t0, v4",
+            "addi {pq}, {pq}, 32",
+            "addi {px}, {px}, 32",
+            "addi {ps}, {ps}, 4",
+            "addi {rem}, {rem}, -1",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vl32}, e32, m4, ta, ma",
+            "vredsum.vs v0, v16, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {out}, v0",
+            pq = inout(reg) pq => _,
+            px = inout(reg) px => _,
+            ps = inout(reg) ps => _,
+            rem = inout(reg) rem => _,
+            vl32 = in(reg) 32_usize,
+            out = lateout(reg) out,
+            out("t0") _,
+            out("v0") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            options(nostack, readonly),
+        );
+    }
+    out
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+fn dot_iq_scaled16_block_v256(q: &[i8; 256], x: &[i8; 256], scales: &[i32; 16]) -> i32 {
+    let out: i32;
+    // SAFETY: Caller guarantees `vlenb >= 32`, `q`/`x` hold 256 `i8` bytes (`16 x 16`), and
+    // `scales` holds 16 `i32` values. Accumulates `sc * q * x` in `v16:v17` (`e32,m2`) with
+    // zero inner reductions and executes exactly one `vredsum.vs` per 256-element block.
+    unsafe {
+        let pq = q.as_ptr();
+        let px = x.as_ptr();
+        let ps = scales.as_ptr();
+        let rem = 16_usize;
+        core::arch::asm!(
+            "vsetivli zero, 16, e32, m2, ta, ma",
+            "vmv.v.i v16, 0",
+            "2:",
+            "vsetivli zero, 16, e8, m1, ta, ma",
+            "vle8.v v2, ({pq})",
+            "vle8.v v3, ({px})",
+            "vwmul.vv v4, v2, v3",
+            "lw t0, 0({ps})",
+            "vsetivli zero, 16, e16, m1, ta, ma",
+            "vwmacc.vx v16, t0, v4",
+            "addi {pq}, {pq}, 16",
+            "addi {px}, {px}, 16",
+            "addi {ps}, {ps}, 4",
+            "addi {rem}, {rem}, -1",
+            "bnez {rem}, 2b",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetivli zero, 16, e32, m2, ta, ma",
+            "vredsum.vs v0, v16, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s {out}, v0",
+            pq = inout(reg) pq => _,
+            px = inout(reg) px => _,
+            ps = inout(reg) ps => _,
+            rem = inout(reg) rem => _,
+            out = lateout(reg) out,
+            out("t0") _,
+            out("v0") _, out("v2") _, out("v3") _, out("v4") _,
+            out("v16") _, out("v17") _,
+            options(nostack, readonly),
+        );
+    }
+    out
+}
+
+#[inline]
+fn dot_iq_scaled32_block(q: &[i8; 256], x: &[i8; 256], scales: &[i32; 8]) -> i32 {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if crate::ime::vlen_bytes() >= 32 {
+        return dot_iq_scaled32_block_v256(q, x, scales);
+    }
+    let mut sumi = 0_i32;
+    for (ib, &sc) in scales.iter().enumerate() {
+        sumi += sc * dot32_i8(&q[ib * 32..], &x[ib * 32..]);
+    }
+    sumi
+}
+
+#[inline]
+fn dot_iq_scaled16_block(q: &[i8; 256], x: &[i8; 256], scales: &[i32; 16]) -> i32 {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if crate::ime::vlen_bytes() >= 32 {
+        return dot_iq_scaled16_block_v256(q, x, scales);
+    }
+    let mut sumi = 0_i32;
+    for (is, &sc) in scales.iter().enumerate() {
+        sumi += sc * dot16_i8(&q[is * 16..], &x[is * 16..]);
+    }
+    sumi
+}
+
 macro_rules! impl_iq_scaled32_dot {
     ($fn_row:ident, $fn_4row:ident, $blk_bytes:expr, $unpack_fn:ident) => {
         #[inline]
@@ -506,11 +629,7 @@ macro_rules! impl_iq_scaled32_dot {
                 if d_eff == 0.0 {
                     continue;
                 }
-                let mut sumi = 0_i32;
-                for ib in 0..8 {
-                    let s = dot32_i8(&q[ib * 32..], &xb.qs[ib * 32..]);
-                    sumi += scales[ib] * s;
-                }
+                let sumi = dot_iq_scaled32_block(&q, &xb.qs, &scales);
                 acc += (d_eff * xb.d) * i32_to_f32(sumi);
             }
             acc
@@ -546,10 +665,7 @@ macro_rules! impl_iq_scaled32_dot {
                     if d_eff == 0.0 {
                         continue;
                     }
-                    let mut sumi = 0_i32;
-                    for ib in 0..8 {
-                        sumi += scales[ib] * dot32_i8(&q[ib * 32..], &xb.qs[ib * 32..]);
-                    }
+                    let sumi = dot_iq_scaled32_block(&q, &xb.qs, &scales);
                     acc[r] += (d_eff * xb.d) * i32_to_f32(sumi);
                 }
             }
@@ -576,10 +692,7 @@ macro_rules! impl_iq_scaled16_dot {
                 if d_eff == 0.0 {
                     continue;
                 }
-                let mut sumi = 0_i32;
-                for is in 0..16 {
-                    sumi += scales[is] * dot16_i8(&q[is * 16..], &xb.qs[is * 16..]);
-                }
+                let sumi = dot_iq_scaled16_block(&q, &xb.qs, &scales);
                 acc += (d_eff * xb.d) * i32_to_f32(sumi);
             }
             acc
@@ -615,10 +728,7 @@ macro_rules! impl_iq_scaled16_dot {
                     if d_eff == 0.0 {
                         continue;
                     }
-                    let mut sumi = 0_i32;
-                    for is in 0..16 {
-                        sumi += scales[is] * dot16_i8(&q[is * 16..], &xb.qs[is * 16..]);
-                    }
+                    let sumi = dot_iq_scaled16_block(&q, &xb.qs, &scales);
                     acc[r] += (d_eff * xb.d) * i32_to_f32(sumi);
                 }
             }
@@ -684,13 +794,11 @@ pub(crate) fn dot_iq1_s_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 
         if d == 0.0 {
             continue;
         }
-        let mut sumi = 0_i32;
+        let sumi = dot_iq_scaled32_block(&q, &xb.qs, &scales);
         let mut sum_delta = 0_i32;
         for ib in 0..8 {
-            let ls = scales[ib];
-            sumi += ls * dot32_i8(&q[ib * 32..], &xb.qs[ib * 32..]);
             let x_sum = i32::from(xb.bsums[ib * 2]) + i32::from(xb.bsums[ib * 2 + 1]);
-            sum_delta += dsigns[ib] * ls * x_sum;
+            sum_delta += dsigns[ib] * scales[ib] * x_sum;
         }
         acc += (d * xb.d) * (i32_to_f32(sumi) + IQ1S_DELTA * i32_to_f32(sum_delta));
     }
@@ -733,17 +841,11 @@ pub(crate) fn dot_iq1_m_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 
         if d == 0.0 {
             continue;
         }
-        let mut sumi = 0_i32;
+        let sumi = dot_iq_scaled16_block(&q, &xb.qs, &scales);
         let mut sum_delta = 0_i32;
         for g in 0..32 {
             let ls = scales[g / 2];
             let x_slice = &xb.qs[g * 8..g * 8 + 8];
-            let q_slice = &q[g * 8..g * 8 + 8];
-            let mut dot8 = 0_i32;
-            for j in 0..8 {
-                dot8 += i32::from(q_slice[j]) * i32::from(x_slice[j]);
-            }
-            sumi += ls * dot8;
             sum_delta += dsigns[g] * ls * sum8_i8(x_slice);
         }
         acc += (d * xb.d) * (i32_to_f32(sumi) + IQ1S_DELTA * i32_to_f32(sum_delta));
