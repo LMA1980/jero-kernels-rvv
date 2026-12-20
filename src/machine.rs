@@ -197,14 +197,14 @@ pub(crate) fn bounds_error(
     offset: usize,
     byte_len: usize,
     buffer_len: usize,
-    reason: String,
+    reason: impl Into<String>,
 ) -> K3Error {
     K3Error::TensorBoundsError {
         tensor_name: tensor_name.to_owned(),
         offset,
         byte_len,
         buffer_len,
-        reason,
+        reason: reason.into(),
     }
 }
 
@@ -1960,5 +1960,443 @@ mod tests {
             Err(K3Error::TensorBoundsError { .. })
         ));
         assert_eq!(out, vec![7.0_f32; total]);
+    }
+}
+
+fn validate_csr_graph(
+    row_ptr: &[u32],
+    col_idx: &[u32],
+    n_rows: usize,
+    n_cols: usize,
+) -> Result<(), K3Error> {
+    if row_ptr.len() != n_rows + 1 {
+        return Err(bounds_error(
+            "csr_row_ptr",
+            0,
+            row_ptr.len(),
+            n_rows + 1,
+            "CSR row_ptr length must equal n_rows + 1",
+        ));
+    }
+    if row_ptr[0] != 0 || (row_ptr[n_rows] as usize) != col_idx.len() {
+        return Err(bounds_error(
+            "csr_row_ptr_bounds",
+            0,
+            row_ptr[n_rows] as usize,
+            col_idx.len(),
+            "CSR row_ptr must start at 0 and end at col_idx.len()",
+        ));
+    }
+    let mut prev = 0_u32;
+    for (r, &p) in row_ptr.iter().enumerate() {
+        if p < prev {
+            return Err(bounds_error(
+                "csr_monotonic",
+                r,
+                p as usize,
+                prev as usize,
+                "CSR row_ptr must be monotonically non-decreasing",
+            ));
+        }
+        prev = p;
+    }
+    let max_col = u32::try_from(n_cols).unwrap_or(u32::MAX);
+    for (e, &c) in col_idx.iter().enumerate() {
+        if c >= max_col {
+            return Err(bounds_error(
+                "csr_col_idx",
+                e,
+                c as usize,
+                n_cols,
+                format!("CSR col_idx[{e}] = {c} out of bounds for n_cols={n_cols}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Computes CSR sparse matrix–dense matrix multiplication: `out = A_csr * features` where
+/// `A_csr` has shape `[n_nodes, n_nodes]` with `u32` `row_ptr`/`col_idx` and `features`/`out`
+/// have shape `[n_nodes, feat_dim]`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid dimensions, non-monotonic CSR pointers,
+/// out-of-bounds `u32` column indices, buffer mismatch, or non-finite values.
+pub fn spmm_csr_f32(
+    out: &mut [f32],
+    row_ptr: &[u32],
+    col_idx: &[u32],
+    values: &[f32],
+    features: &[f32],
+    n_nodes: usize,
+    feat_dim: usize,
+) -> Result<(), K3Error> {
+    let n_nodes = check_positive_dim("spmm_n_nodes", n_nodes)?;
+    let feat_dim = check_positive_dim("spmm_feat_dim", feat_dim)?;
+    validate_csr_graph(row_ptr, col_idx, n_nodes, n_nodes)?;
+    check_exact_len("spmm_values", values.len(), col_idx.len())?;
+    let total = checked_product("spmm_total", n_nodes, feat_dim, "n_nodes * feat_dim")?;
+    check_exact_len("spmm_features", features.len(), total)?;
+    check_exact_len("spmm_out", out.len(), total)?;
+    check_all_finite("spmm_values", values)?;
+    check_all_finite("spmm_features", features)?;
+
+    out.fill(0.0_f32);
+    for r in 0..n_nodes {
+        let start = row_ptr[r] as usize;
+        let end = row_ptr[r + 1] as usize;
+        let out_row = &mut out[r * feat_dim..(r + 1) * feat_dim];
+        for e in start..end {
+            let c = col_idx[e] as usize;
+            let w = values[e];
+            let feat_row = &features[c * feat_dim..(c + 1) * feat_dim];
+            for d in 0..feat_dim {
+                out_row[d] += w * feat_row[d];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes segment-wise `LeakyReLU` + max-shifted `softmax` over CSR neighborhood edge logits
+/// for Graph Attention Networks (`GAT`).
+///
+/// Each target node `r in 0..n_nodes` normalizes its incoming edges `row_ptr[r]..row_ptr[r+1]`
+/// independently for numerical stability.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid CSR structure, length mismatch, or
+/// non-finite logits / slope.
+pub fn edge_softmax_gat_f32(
+    out_weights: &mut [f32],
+    edge_logits: &[f32],
+    row_ptr: &[u32],
+    n_nodes: usize,
+    leaky_relu_slope: f32,
+) -> Result<(), K3Error> {
+    let n_nodes = check_positive_dim("gat_n_nodes", n_nodes)?;
+    if row_ptr.len() != n_nodes + 1 {
+        return Err(bounds_error(
+            "gat_row_ptr",
+            0,
+            row_ptr.len(),
+            n_nodes + 1,
+            "GAT row_ptr length must equal n_nodes + 1",
+        ));
+    }
+    let nnz = edge_logits.len();
+    check_exact_len("gat_out_weights", out_weights.len(), nnz)?;
+    if row_ptr[0] != 0 || (row_ptr[n_nodes] as usize) != nnz {
+        return Err(bounds_error(
+            "gat_row_ptr_bounds",
+            0,
+            row_ptr[n_nodes] as usize,
+            nnz,
+            "GAT row_ptr must start at 0 and end at edge_logits.len()",
+        ));
+    }
+    if !leaky_relu_slope.is_finite() {
+        return Err(bounds_error(
+            "gat_slope",
+            0,
+            0,
+            0,
+            "leaky_relu_slope must be finite",
+        ));
+    }
+    check_all_finite("gat_edge_logits", edge_logits)?;
+
+    let mut prev = 0_u32;
+    for r in 0..n_nodes {
+        let end_u = row_ptr[r + 1];
+        if end_u < prev {
+            return Err(bounds_error(
+                "gat_monotonic",
+                r + 1,
+                end_u as usize,
+                prev as usize,
+                "GAT row_ptr must be monotonically non-decreasing",
+            ));
+        }
+        let s = prev as usize;
+        let e = end_u as usize;
+        prev = end_u;
+        if s == e {
+            continue;
+        }
+        let mut max_v = f32::NEG_INFINITY;
+        for &raw in &edge_logits[s..e] {
+            let act = if raw >= 0.0_f32 {
+                raw
+            } else {
+                leaky_relu_slope * raw
+            };
+            max_v = max_v.max(act);
+        }
+        let mut sum_exp = 0.0_f64;
+        for i in s..e {
+            let raw = edge_logits[i];
+            let act = if raw >= 0.0_f32 {
+                raw
+            } else {
+                leaky_relu_slope * raw
+            };
+            let ex = f64::from(act - max_v).exp();
+            #[expect(clippy::cast_possible_truncation, reason = "exp(<=0) in (0, 1]")]
+            {
+                out_weights[i] = ex as f32;
+            }
+            sum_exp += ex;
+        }
+        let inv = 1.0_f64 / sum_exp;
+        for val in &mut out_weights[s..e] {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "normalized probability in [0, 1]"
+            )]
+            {
+                *val = (f64::from(*val) * inv) as f32;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Computes truncated 1D complex spectral multiplication (`FNO` layer) using split real/imag slices:
+///
+/// - `in_re` / `in_im`: `[in_ch, n_modes_in]`
+/// - `w_re` / `w_im`: `[out_ch, in_ch, n_modes]`
+/// - `out_re` / `out_im`: `[out_ch, n_modes_out]` (only first `n_modes` populated; tail zeroed)
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if `n_modes > n_modes_in.min(n_modes_out)`, lengths
+/// mismatch, or inputs contain non-finite values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "1D FNO spectral contraction accepts split real/imag output, input, weights, and channel/mode counts"
+)]
+pub fn spectral_mul_1d_f32(
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    in_re: &[f32],
+    in_im: &[f32],
+    w_re: &[f32],
+    w_im: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    n_modes_in: usize,
+    n_modes_out: usize,
+    n_modes: usize,
+) -> Result<(), K3Error> {
+    let in_ch = check_positive_dim("fno1d_in_ch", in_ch)?;
+    let out_ch = check_positive_dim("fno1d_out_ch", out_ch)?;
+    let n_modes_in = check_positive_dim("fno1d_modes_in", n_modes_in)?;
+    let n_modes_out = check_positive_dim("fno1d_modes_out", n_modes_out)?;
+    if n_modes > n_modes_in.min(n_modes_out) {
+        return Err(bounds_error(
+            "fno1d_modes",
+            0,
+            n_modes,
+            n_modes_in.min(n_modes_out),
+            "truncated mode count exceeds input/output spectrum length",
+        ));
+    }
+    let in_len = checked_product("fno1d_in_len", in_ch, n_modes_in, "in_ch*modes_in")?;
+    let out_len = checked_product("fno1d_out_len", out_ch, n_modes_out, "out_ch*modes_out")?;
+    let w_len = checked_product("fno1d_w_len", out_ch * in_ch, n_modes, "out_ch*in_ch*modes")?;
+    check_exact_len("fno1d_in_re", in_re.len(), in_len)?;
+    check_exact_len("fno1d_in_im", in_im.len(), in_len)?;
+    check_exact_len("fno1d_out_re", out_re.len(), out_len)?;
+    check_exact_len("fno1d_out_im", out_im.len(), out_len)?;
+    check_exact_len("fno1d_w_re", w_re.len(), w_len)?;
+    check_exact_len("fno1d_w_im", w_im.len(), w_len)?;
+    check_all_finite("fno1d_in_re", in_re)?;
+    check_all_finite("fno1d_in_im", in_im)?;
+    check_all_finite("fno1d_w_re", w_re)?;
+    check_all_finite("fno1d_w_im", w_im)?;
+
+    out_re.fill(0.0_f32);
+    out_im.fill(0.0_f32);
+    for oc in 0..out_ch {
+        for m in 0..n_modes {
+            let mut acc_re = 0.0_f32;
+            let mut acc_im = 0.0_f32;
+            for ic in 0..in_ch {
+                let x_idx = ic * n_modes_in + m;
+                let w_idx = (oc * in_ch + ic) * n_modes + m;
+                let xr = in_re[x_idx];
+                let xi = in_im[x_idx];
+                let wr = w_re[w_idx];
+                let wi = w_im[w_idx];
+                acc_re += xr * wr - xi * wi;
+                acc_im += xr * wi + xi * wr;
+            }
+            out_re[oc * n_modes_out + m] = acc_re;
+            out_im[oc * n_modes_out + m] = acc_im;
+        }
+    }
+    Ok(())
+}
+
+/// Computes truncated 2D complex spectral multiplication (`FNO` 2D layer) using split real/imag
+/// slices over `[ch, h, w]` truncated to `[modes_h, modes_w]`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid mode bounds, mismatched lengths, or
+/// non-finite values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D FNO spectral contraction accepts split real/imag tensors and spatial/mode dimensions"
+)]
+pub fn spectral_mul_2d_f32(
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+    in_re: &[f32],
+    in_im: &[f32],
+    w_re: &[f32],
+    w_im: &[f32],
+    in_ch: usize,
+    out_ch: usize,
+    h: usize,
+    w: usize,
+    modes_h: usize,
+    modes_w: usize,
+) -> Result<(), K3Error> {
+    let in_ch = check_positive_dim("fno2d_in_ch", in_ch)?;
+    let out_ch = check_positive_dim("fno2d_out_ch", out_ch)?;
+    let h = check_positive_dim("fno2d_h", h)?;
+    let w = check_positive_dim("fno2d_w", w)?;
+    if modes_h > h || modes_w > w {
+        return Err(bounds_error(
+            "fno2d_modes",
+            0,
+            modes_h.max(modes_w),
+            h.max(w),
+            "2D truncated modes exceed spectrum dimensions",
+        ));
+    }
+    let hw = checked_product("fno2d_hw", h, w, "h*w")?;
+    let mhw = checked_product("fno2d_mhw", modes_h, modes_w, "modes_h*modes_w")?;
+    let in_len = checked_product("fno2d_in_len", in_ch, hw, "in_ch*h*w")?;
+    let out_len = checked_product("fno2d_out_len", out_ch, hw, "out_ch*h*w")?;
+    let w_len = checked_product("fno2d_w_len", out_ch * in_ch, mhw, "out_ch*in_ch*mh*mw")?;
+    check_exact_len("fno2d_in_re", in_re.len(), in_len)?;
+    check_exact_len("fno2d_in_im", in_im.len(), in_len)?;
+    check_exact_len("fno2d_out_re", out_re.len(), out_len)?;
+    check_exact_len("fno2d_out_im", out_im.len(), out_len)?;
+    check_exact_len("fno2d_w_re", w_re.len(), w_len)?;
+    check_exact_len("fno2d_w_im", w_im.len(), w_len)?;
+    check_all_finite("fno2d_in_re", in_re)?;
+    check_all_finite("fno2d_in_im", in_im)?;
+    check_all_finite("fno2d_w_re", w_re)?;
+    check_all_finite("fno2d_w_im", w_im)?;
+
+    out_re.fill(0.0_f32);
+    out_im.fill(0.0_f32);
+    for oc in 0..out_ch {
+        for my in 0..modes_h {
+            for mx in 0..modes_w {
+                let mut acc_re = 0.0_f32;
+                let mut acc_im = 0.0_f32;
+                for ic in 0..in_ch {
+                    let x_idx = (ic * h + my) * w + mx;
+                    let w_idx = ((oc * in_ch + ic) * modes_h + my) * modes_w + mx;
+                    let xr = in_re[x_idx];
+                    let xi = in_im[x_idx];
+                    let wr = w_re[w_idx];
+                    let wi = w_im[w_idx];
+                    acc_re += xr * wr - xi * wi;
+                    acc_im += xr * wi + xi * wr;
+                }
+                let o_idx = (oc * h + my) * w + mx;
+                out_re[o_idx] = acc_re;
+                out_im[o_idx] = acc_im;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m12_gnn_fno_tests {
+    use super::*;
+
+    #[test]
+    fn test_spmm_csr_and_gat_softmax() {
+        // 3x3 sparse matrix:
+        // [2, 0, 1]
+        // [0, 3, 0]
+        // [1, 1, 0]
+        let row_ptr = [0_u32, 2, 3, 5];
+        let col_idx = [0_u32, 2, 1, 0, 1];
+        let values = [2.0_f32, 1.0, 3.0, 1.0, 1.0];
+        let feats = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let mut out = [0.0_f32; 6];
+        spmm_csr_f32(&mut out, &row_ptr, &col_idx, &values, &feats, 3, 2).expect("spmm");
+        assert_eq!(out, [7.0, 10.0, 9.0, 12.0, 4.0, 6.0]);
+
+        let logits = [0.0_f32, 0.0, 5.0, -1.0, -1.0];
+        let mut weights = [0.0_f32; 5];
+        edge_softmax_gat_f32(&mut weights, &logits, &row_ptr, 3, 0.2).expect("gat softmax");
+        assert!((weights[0] - 0.5).abs() < 1e-6);
+        assert!((weights[1] - 0.5).abs() < 1e-6);
+        assert!((weights[2] - 1.0).abs() < 1e-6);
+        assert!((weights[3] - 0.5).abs() < 1e-6);
+        assert!((weights[4] - 0.5).abs() < 1e-6);
+
+        // Non-monotonic row_ptr fails closed.
+        assert!(matches!(
+            spmm_csr_f32(&mut out, &[0, 3, 2, 5], &col_idx, &values, &feats, 3, 2),
+            Err(K3Error::TensorBoundsError { .. })
+        ));
+    }
+
+    #[test]
+    fn test_spectral_mul_1d_and_2d() {
+        // (1 + 2i) * (3 + 4i) = -5 + 10i
+        let mut or1 = [0.0_f32; 2];
+        let mut oi1 = [0.0_f32; 2];
+        spectral_mul_1d_f32(
+            &mut or1,
+            &mut oi1,
+            &[1.0, 99.0],
+            &[2.0, 99.0],
+            &[3.0],
+            &[4.0],
+            1,
+            1,
+            2,
+            2,
+            1,
+        )
+        .expect("fno 1d");
+        assert!((or1[0] - (-5.0)).abs() < 1e-5);
+        assert!((oi1[0] - 10.0).abs() < 1e-5);
+        assert_eq!(or1[1], 0.0);
+
+        let mut or2 = [0.0_f32; 4];
+        let mut oi2 = [0.0_f32; 4];
+        spectral_mul_2d_f32(
+            &mut or2,
+            &mut oi2,
+            &[1.0, 0.0, 0.0, 0.0],
+            &[2.0, 0.0, 0.0, 0.0],
+            &[3.0],
+            &[4.0],
+            1,
+            1,
+            2,
+            2,
+            1,
+            1,
+        )
+        .expect("fno 2d");
+        assert!((or2[0] - (-5.0)).abs() < 1e-5);
+        assert!((oi2[0] - 10.0).abs() < 1e-5);
+        assert_eq!(or2[3], 0.0);
     }
 }

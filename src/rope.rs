@@ -1068,3 +1068,187 @@ mod tests {
         assert!((out[3] - 15.0).abs() < 1e-4);
     }
 }
+
+fn rotate_axis_pairs(slice: &mut [f32], pos: f32, freq_base: f32) {
+    let half = slice.len() / 2;
+    #[expect(clippy::cast_precision_loss, reason = "rotary axis dim fits in f64")]
+    let dim_f64 = slice.len() as f64;
+    let base_f64 = f64::from(freq_base);
+    let pos_f64 = f64::from(pos);
+    for i in 0..half {
+        #[expect(clippy::cast_precision_loss, reason = "pair index fits in f64")]
+        let inv_freq = base_f64.powf(-(2.0_f64 * (i as f64)) / dim_f64);
+        let theta = pos_f64 * inv_freq;
+        #[expect(clippy::cast_possible_truncation, reason = "cos/sin in [-1, 1]")]
+        let c = theta.cos() as f32;
+        #[expect(clippy::cast_possible_truncation, reason = "cos/sin in [-1, 1]")]
+        let s = theta.sin() as f32;
+        let x0 = slice[2 * i];
+        let x1 = slice[2 * i + 1];
+        slice[2 * i] = x0 * c - x1 * s;
+        slice[2 * i + 1] = x0 * s + x1 * c;
+    }
+}
+
+/// Applies 2D axial Rotary Position Embeddings `(h, w)` in-place across `[num_heads, head_dim]`.
+///
+/// Validates `d_h + d_w == head_dim`, with both `d_h` and `d_w` even and `> 0`, and rejects
+/// non-finite coordinates, `freq_base <= 0`, or non-finite values fail-closed.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid partition sums, odd dimensions, buffer
+/// mismatch, or non-finite inputs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "2D axial RoPE accepts head tensor, geometry, partition widths, (h, w) coords, and frequency base"
+)]
+pub fn apply_rope_2d_axial_f32(
+    x: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    d_h: usize,
+    d_w: usize,
+    pos_h: f32,
+    pos_w: f32,
+    freq_base: f32,
+) -> Result<(), K3Error> {
+    use crate::machine::{
+        bounds_error, check_all_finite, check_exact_len, check_positive_dim, check_positive_finite,
+        checked_product,
+    };
+    let num_heads = check_positive_dim("rope2d_num_heads", num_heads)?;
+    let head_dim = check_positive_dim("rope2d_head_dim", head_dim)?;
+    if d_h == 0 || d_w == 0 || d_h + d_w != head_dim || d_h % 2 != 0 || d_w % 2 != 0 {
+        return Err(bounds_error(
+            "rope2d_partition",
+            0,
+            d_h + d_w,
+            head_dim,
+            format!(
+                "2D RoPE requires even non-zero d_h ({d_h}) + d_w ({d_w}) == head_dim ({head_dim})"
+            ),
+        ));
+    }
+    let total = checked_product("rope2d_total", num_heads, head_dim, "num_heads * head_dim")?;
+    check_exact_len("rope2d_x", x.len(), total)?;
+    let freq_base = check_positive_finite("rope2d_freq_base", freq_base)?;
+    if !pos_h.is_finite() || !pos_w.is_finite() {
+        return Err(bounds_error(
+            "rope2d_pos",
+            0,
+            0,
+            0,
+            "2D axial RoPE coordinates must be finite",
+        ));
+    }
+    check_all_finite("rope2d_x", x)?;
+
+    for h in 0..num_heads {
+        let head = &mut x[h * head_dim..(h + 1) * head_dim];
+        rotate_axis_pairs(&mut head[..d_h], pos_h, freq_base);
+        rotate_axis_pairs(&mut head[d_h..d_h + d_w], pos_w, freq_base);
+    }
+    Ok(())
+}
+
+/// Applies 3D spatiotemporal axial Rotary Position Embeddings `(t, h, w)` in-place across
+/// `[num_heads, head_dim]`.
+///
+/// Validates `d_t + d_h + d_w == head_dim`, with each axis dimension even and `> 0`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid partition sums, odd dimensions, buffer
+/// mismatch, or non-finite inputs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "3D axial RoPE accepts head tensor, geometry, (d_t, d_h, d_w) partition widths, (t, h, w) coords, and frequency base"
+)]
+pub fn apply_rope_3d_axial_f32(
+    x: &mut [f32],
+    num_heads: usize,
+    head_dim: usize,
+    d_t: usize,
+    d_h: usize,
+    d_w: usize,
+    pos_t: f32,
+    pos_h: f32,
+    pos_w: f32,
+    freq_base: f32,
+) -> Result<(), K3Error> {
+    use crate::machine::{
+        bounds_error, check_all_finite, check_exact_len, check_positive_dim, check_positive_finite,
+        checked_product,
+    };
+    let num_heads = check_positive_dim("rope3d_num_heads", num_heads)?;
+    let head_dim = check_positive_dim("rope3d_head_dim", head_dim)?;
+    let sum = d_t.saturating_add(d_h).saturating_add(d_w);
+    if d_t == 0
+        || d_h == 0
+        || d_w == 0
+        || sum != head_dim
+        || d_t % 2 != 0
+        || d_h % 2 != 0
+        || d_w % 2 != 0
+    {
+        return Err(bounds_error(
+            "rope3d_partition",
+            0,
+            sum,
+            head_dim,
+            format!(
+                "3D RoPE requires even non-zero d_t ({d_t}) + d_h ({d_h}) + d_w ({d_w}) == head_dim ({head_dim})"
+            ),
+        ));
+    }
+    let total = checked_product("rope3d_total", num_heads, head_dim, "num_heads * head_dim")?;
+    check_exact_len("rope3d_x", x.len(), total)?;
+    let freq_base = check_positive_finite("rope3d_freq_base", freq_base)?;
+    if !pos_t.is_finite() || !pos_h.is_finite() || !pos_w.is_finite() {
+        return Err(bounds_error(
+            "rope3d_pos",
+            0,
+            0,
+            0,
+            "3D axial RoPE coordinates must be finite",
+        ));
+    }
+    check_all_finite("rope3d_x", x)?;
+
+    for h in 0..num_heads {
+        let head = &mut x[h * head_dim..(h + 1) * head_dim];
+        rotate_axis_pairs(&mut head[..d_t], pos_t, freq_base);
+        rotate_axis_pairs(&mut head[d_t..d_t + d_h], pos_h, freq_base);
+        rotate_axis_pairs(&mut head[d_t + d_h..d_t + d_h + d_w], pos_w, freq_base);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m12_axial_rope_tests {
+    use super::*;
+
+    #[test]
+    fn test_axial_rope_2d_3d_norm_preservation() {
+        let orig = [
+            1.0_f32, -2.0, 3.0, 4.0, -1.5, 2.5, 0.5, -0.5, 2.0, 1.0, -3.0, 0.25,
+        ];
+        let norm_orig: f32 = orig.iter().map(|v| v * v).sum::<f32>().sqrt();
+
+        let mut x2 = orig;
+        apply_rope_2d_axial_f32(&mut x2, 1, 12, 6, 6, 3.0, 7.0, 10_000.0).expect("2d rope");
+        let norm2: f32 = x2.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm2 - norm_orig).abs() < 1e-4);
+
+        let mut x3 = orig;
+        apply_rope_3d_axial_f32(&mut x3, 1, 12, 4, 4, 4, 2.0, 5.0, 9.0, 10_000.0).expect("3d rope");
+        let norm3: f32 = x3.iter().map(|v| v * v).sum::<f32>().sqrt();
+        assert!((norm3 - norm_orig).abs() < 1e-4);
+
+        assert!(matches!(
+            apply_rope_3d_axial_f32(&mut x3, 1, 12, 4, 4, 2, 1.0, 1.0, 1.0, 10_000.0),
+            Err(K3Error::TensorBoundsError { .. })
+        ));
+    }
+}

@@ -9,11 +9,15 @@ use jero_core::{K3Error, QuantType, TensorView};
 
 pub mod attention;
 pub mod audio;
+pub mod cad_dfm;
+pub mod diffusion;
 pub mod embed;
+pub mod geometry3d;
 pub mod ime;
 pub mod iq_tables;
 pub mod machine;
 pub mod norm;
+pub mod qoe;
 pub mod quant;
 pub mod quant_gemm;
 pub mod quant_iq;
@@ -22,6 +26,7 @@ pub mod residual;
 pub mod rope;
 pub mod ssm;
 pub mod swiglu;
+pub mod verticals;
 pub mod vision;
 
 pub use embed as embedding;
@@ -36,12 +41,36 @@ pub use attention::{
 };
 pub use audio::{
     WHISPER_FFT_POINTS, WHISPER_HOP_LENGTH, WHISPER_N_BINS_201, WHISPER_N_BINS_257, WHISPER_N_FFT,
-    conv1d_k3_gelu_f32, conv1d_k3_gelu_f32_scalar, hann_window_f32, hann_window_f32_scalar,
-    log_mel_spectrogram_whisper_f32, log_mel_spectrogram_whisper_f32_scalar,
-    rfft_power_spectrum_512_f32,
+    conv_transpose1d_f32, conv_transpose1d_f32_scalar, conv1d_k3_gelu_f32,
+    conv1d_k3_gelu_f32_scalar, hann_window_f32, hann_window_f32_scalar, istft_hann_overlap_add_f32,
+    istft_hann_overlap_add_f32_scalar, log_mel_spectrogram_whisper_f32,
+    log_mel_spectrogram_whisper_f32_scalar, resample_polyphase_f32, resample_polyphase_f32_scalar,
+    resampled_len, rfft_power_spectrum_512_f32, rvq_dequant_sum_codebooks_f32,
+    rvq_dequant_sum_codebooks_f32_scalar, snake1d_activation_f32, snake1d_activation_f32_scalar,
+    stft_hann_f32,
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
-pub use audio::{conv1d_k3_gelu_f32_rvv, hann_window_f32_rvv, log_mel_spectrogram_whisper_f32_rvv};
+pub use audio::{
+    conv_transpose1d_f32_rvv, conv1d_k3_gelu_f32_rvv, hann_window_f32_rvv,
+    istft_hann_overlap_add_f32_rvv, log_mel_spectrogram_whisper_f32_rvv,
+    resample_polyphase_f32_rvv, rvq_dequant_sum_codebooks_f32_rvv, snake1d_activation_f32_rvv,
+};
+pub use cad_dfm::{
+    Aabb3, OverhangHistogram, Segment2d, ThicknessClearanceReport, TriangleBvh, VolumeDiffReport,
+    VoxelCollisionReport, WatertightReport, bvh_ray_thickness_clearance_f32,
+    face_normal_overhang_histogram_f32, mesh_watertight_edge_parity, slice_mesh_z_plane_f32,
+    voxel_csg_intersection_f32, voxel_stl_volume_diff_f32,
+};
+pub use diffusion::{
+    cfg_guidance_blend_f32, cfg_guidance_blend_f32_scalar, dpm_solver_pp_2m_step_f32,
+    dpm_solver_pp_2m_step_f32_scalar, euler_flow_step_f32, euler_flow_step_f32_scalar,
+    linear_attention_dit_f32, linear_attention_dit_f32_scalar,
+};
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub use diffusion::{
+    cfg_guidance_blend_f32_rvv, dpm_solver_pp_2m_step_f32_rvv, euler_flow_step_f32_rvv,
+    linear_attention_dit_f32_rvv,
+};
 pub use embed::{
     EMBED_POOL_CLS, EMBED_POOL_LAST_TOKEN, EMBED_POOL_MEAN, cosine_similarity_batch_f32,
     cosine_similarity_batch_f32_scalar, pool_and_l2_normalize_f32,
@@ -51,6 +80,7 @@ pub use embed::{
 pub use embed::{
     cosine_similarity_batch_f32_rvv, pool_and_l2_normalize_f32_rvv, rerank_sigmoid_scores_f32_rvv,
 };
+pub use geometry3d::{TriMesh, marching_cubes_extract_f32, sample_triplane_f32};
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use ime::tile_dot_rvv;
 pub use ime::{
@@ -60,8 +90,9 @@ pub use ime::{
     unpack_tq2_0_block_i8, vlen_bytes,
 };
 pub use machine::{
-    AxisMlpWeights, TabPfnAttentionAxis, TabPfnAttentionShape, gelu_f32, gelu_f32_scalar,
-    gelu_inplace_f32, layernorm_f32, layernorm_f32_scalar, layernorm_f32_vla_stripmined,
+    AxisMlpWeights, TabPfnAttentionAxis, TabPfnAttentionShape, edge_softmax_gat_f32, gelu_f32,
+    gelu_f32_scalar, gelu_inplace_f32, layernorm_f32, layernorm_f32_scalar,
+    layernorm_f32_vla_stripmined, spectral_mul_1d_f32, spectral_mul_2d_f32, spmm_csr_f32,
     tabpfn_dual_axis_attention_f32, tabpfn_dual_axis_self_attention_f32,
     tabpfn_feature_attention_f32, tabpfn_sample_attention_f32, tokenize_continuous_features_f32,
     tokenize_continuous_features_f32_scalar, tokenize_continuous_features_f32_vla_stripmined,
@@ -70,14 +101,30 @@ pub use machine::{
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use machine::{layernorm_f32_rvv, tokenize_continuous_features_f32_rvv};
-#[cfg(all(target_arch = "riscv64", not(miri)))]
-pub use norm::rmsnorm_unit_offset_rvv;
 pub use norm::{
-    l2_norm_f32, l2_norm_f32_in_place, l2_norm_f32_in_place_scalar, l2_norm_f32_scalar,
-    l2_norm_inplace_f32, qk_norm_inplace, rmsnorm_unit_offset, rmsnorm_unit_offset_scalar,
+    adaln_zero_modulate_f32, adaln_zero_modulate_f32_scalar, groupnorm_silu_f32,
+    groupnorm_silu_f32_scalar, l2_norm_f32, l2_norm_f32_in_place, l2_norm_f32_in_place_scalar,
+    l2_norm_f32_scalar, l2_norm_inplace_f32, qk_norm_inplace, rmsnorm_unit_offset,
+    rmsnorm_unit_offset_scalar,
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
+pub use norm::{adaln_zero_modulate_f32_rvv, groupnorm_silu_f32_rvv, rmsnorm_unit_offset_rvv};
+#[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use norm::{l2_norm_f32_in_place_rvv, l2_norm_f32_rvv};
+pub use qoe::{
+    BiquadCoeffs, BiquadState, ImageLayout, anime4k_dw_sep_conv_pixel_shuffle_f32,
+    anime4k_dw_sep_conv_pixel_shuffle_f32_scalar, bs1770_integrated_lufs_f32,
+    bs1770_k_weight_coeffs, bs1770_k_weight_filter_f32, bs1770_k_weight_filter_f32_scalar,
+    erb_complex_spectral_mask_f32, erb_complex_spectral_mask_f32_scalar,
+    lpips_channel_l2_distance_f32, lpips_channel_l2_distance_f32_scalar,
+    rife_flow_warp_bilinear_f32, rife_flow_warp_bilinear_f32_scalar,
+};
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub use qoe::{
+    anime4k_dw_sep_conv_pixel_shuffle_f32_rvv, bs1770_k_weight_filter_f32_rvv,
+    erb_complex_spectral_mask_f32_rvv, lpips_channel_l2_distance_f32_rvv,
+    rife_flow_warp_bilinear_f32_rvv,
+};
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use quant::dequantize_iq4_nl_row_rvv;
 pub use quant::{
@@ -151,9 +198,10 @@ pub use residual::{
     ngpt_residual_lerp_f32_rvv, ngpt_residual_lerp_in_place_rvv, ngpt_residual_lerp_inplace_rvv,
 };
 pub use rope::{
-    RopeScalingConfig, RopeType, apply_rope_inplace, apply_rope_inplace_with_layout,
-    apply_rope_with_cos_sin, apply_rope_with_inv_freq, apply_rope_with_inv_freq_and_layout,
-    compute_rope_cos_sin, precompute_rope_inv_freq,
+    RopeScalingConfig, RopeType, apply_rope_2d_axial_f32, apply_rope_3d_axial_f32,
+    apply_rope_inplace, apply_rope_inplace_with_layout, apply_rope_with_cos_sin,
+    apply_rope_with_inv_freq, apply_rope_with_inv_freq_and_layout, compute_rope_cos_sin,
+    precompute_rope_inv_freq,
 };
 pub use ssm::{
     lfm2_shortconv_step_f32, mamba2_conv1d_silu_chunk_f32, mamba2_conv1d_silu_step,
@@ -168,10 +216,21 @@ pub use swiglu::{
     bf16_to_f32_finite, bf16_to_f32_ieee, geglu_f32, gelu_scalar_f32, logit_softcap_tanh_inplace,
     swiglu_f32, swiglu_f32_scalar,
 };
+pub use verticals::{
+    BayerPattern, PointPillarsConfig, Se3Transform, bandpass_biquad_coeffs,
+    bayer14_demosaic_rgb_f32, biquad_filterbank_f32, hounsfield_window_norm_i16_to_f32,
+    hounsfield_window_norm_i16_to_f32_scalar, notch_biquad_coeffs, pointpillars_scatter_f32,
+    se3_compose, se3_transform_points_f32, se3_transform_points_f32_scalar, tetrahedral_lut3d_f32,
+};
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub use verticals::{hounsfield_window_norm_i16_to_f32_rvv, se3_transform_points_f32_rvv};
 pub use vision::{
-    conv2d_patch_embed_f32, conv2d_patch_embed_f32_scalar, interpolate_2d_pos_embed_f32,
-    pixel_shuffle_merge_2x2_f32, pixel_shuffle_merge_2x2_f32_scalar, resize_rgb_bilinear_norm_f32,
-    resize_rgb_bilinear_norm_f32_scalar,
+    CausalConv3dParams, Conv2dParams, DetectionBox2d, causal_conv3d_tiled_f32,
+    conv_transpose2d_f32, conv2d_f32, conv2d_i8_ime_im2col, conv2d_patch_embed_f32,
+    conv2d_patch_embed_f32_scalar, interpolate_2d_pos_embed_f32, mask_bilinear_threshold_f32,
+    nms_boxes_iou_f32, pixel_shuffle_merge_2x2_f32, pixel_shuffle_merge_2x2_f32_scalar,
+    resize_rgb_bilinear_norm_f32, resize_rgb_bilinear_norm_f32_scalar, roi_align_2d_f32,
+    upsample_bicubic_2x_f32, upsample_nearest_2x_f32,
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use vision::{

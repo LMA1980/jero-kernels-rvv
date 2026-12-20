@@ -345,7 +345,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#17c99026cbcf07493e20ff27ee3deffc3a72a52d"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#28e200da71dc56a83b4f3b78e4faf52124a032a3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
