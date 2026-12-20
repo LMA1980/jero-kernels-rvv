@@ -1003,3 +1003,1123 @@ mod tests {
         ));
     }
 }
+
+/// Computes an in-place radix-2 Cooley-Tukey complex FFT (when `inverse == false`) or inverse
+/// FFT scaled by `1 / n` (when `inverse == true`). `re.len() == im.len()` must be a power of 2.
+fn fft_radix2_inplace(re: &mut [f32], im: &mut [f32], inverse: bool) {
+    let n = re.len();
+    debug_assert_eq!(n, im.len());
+    debug_assert!(n.is_power_of_two());
+
+    let log_n = n.trailing_zeros();
+    if log_n == 0 {
+        return;
+    }
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - log_n);
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+
+    let sign = if inverse { 1.0_f64 } else { -1.0_f64 };
+    for stage in 1..=log_n {
+        let m = 1_usize << stage;
+        let half = m >> 1;
+        #[expect(clippy::cast_precision_loss, reason = "FFT stage width fits in f64")]
+        let m_f64 = m as f64;
+        for j in 0..half {
+            #[expect(clippy::cast_precision_loss, reason = "butterfly index fits in f64")]
+            let angle = sign * 2.0_f64 * PI * (j as f64) / m_f64;
+            #[expect(clippy::cast_possible_truncation, reason = "twiddle fits in f32")]
+            let w_re = angle.cos() as f32;
+            #[expect(clippy::cast_possible_truncation, reason = "twiddle fits in f32")]
+            let w_im = angle.sin() as f32;
+            let mut k = 0_usize;
+            while k < n {
+                let i1 = k + j;
+                let i2 = i1 + half;
+                let r2 = re[i2];
+                let im2 = im[i2];
+                let t_re = w_re * r2 - w_im * im2;
+                let t_im = w_re * im2 + w_im * r2;
+                let u_re = re[i1];
+                let u_im = im[i1];
+                re[i1] = u_re + t_re;
+                im[i1] = u_im + t_im;
+                re[i2] = u_re - t_re;
+                im[i2] = u_im - t_im;
+                k += m;
+            }
+        }
+    }
+
+    if inverse {
+        #[expect(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "FFT size fits in f64 and 1/n fits in f32"
+        )]
+        let inv_n = (1.0_f64 / (n as f64)) as f32;
+        for i in 0..n {
+            re[i] *= inv_n;
+            im[i] *= inv_n;
+        }
+    }
+}
+
+/// Computes a Hann-windowed forward real STFT producing `[n_frames, n_fft / 2 + 1]` split
+/// real/imaginary frequency bins (centered reflection/zero padding matches [`istft_hann_overlap_add_f32`]).
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if `n_fft` is not a power of 2 (`>= 2`), `hop_length == 0`,
+/// `hop_length > n_fft`, buffer lengths mismatch, or inputs are non-finite.
+pub fn stft_hann_f32(
+    spec_re: &mut [f32],
+    spec_im: &mut [f32],
+    signal: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(), K3Error> {
+    if n_fft < 2 || !n_fft.is_power_of_two() {
+        return Err(bounds_error(
+            "stft_n_fft",
+            0,
+            n_fft,
+            2,
+            format!("n_fft must be a power of 2 >= 2, got {n_fft}"),
+        ));
+    }
+    let hop = check_positive_dim("stft_hop_length", hop_length)?;
+    if hop > n_fft {
+        return Err(bounds_error(
+            "stft_hop_length",
+            0,
+            hop,
+            n_fft,
+            format!("hop_length {hop} exceeds n_fft {n_fft}"),
+        ));
+    }
+    let n_frames = check_positive_dim("stft_n_frames", n_frames)?;
+    let n_bins = n_fft / 2 + 1;
+    let spec_len = checked_product("stft_spec_len", n_frames, n_bins, "n_frames * n_bins")?;
+    check_exact_len("stft_spec_re", spec_re.len(), spec_len)?;
+    check_exact_len("stft_spec_im", spec_im.len(), spec_len)?;
+    check_all_finite("stft_signal", signal)?;
+
+    let mut win = vec![0.0_f32; n_fft];
+    hann_window_f32_scalar(&mut win, n_fft)?;
+    let mut re = vec![0.0_f32; n_fft];
+    let mut im = vec![0.0_f32; n_fft];
+
+    for f in 0..n_frames {
+        let start = f * hop;
+        for i in 0..n_fft {
+            let idx = start + i;
+            re[i] = if idx < signal.len() {
+                signal[idx] * win[i]
+            } else {
+                0.0_f32
+            };
+            im[i] = 0.0_f32;
+        }
+        fft_radix2_inplace(&mut re, &mut im, false);
+        let row = f * n_bins;
+        spec_re[row..row + n_bins].copy_from_slice(&re[..n_bins]);
+        spec_im[row..row + n_bins].copy_from_slice(&im[..n_bins]);
+    }
+    Ok(())
+}
+
+/// Computes Hann-windowed inverse STFT with squared-window overlap-add normalization.
+///
+/// Reconstructs `out` of length `(n_frames - 1) * hop_length + n_fft` from split complex frames
+/// `[n_frames, n_fft / 2 + 1]`. Caller supplies `norm_scratch` of the same length as `out` to
+/// avoid heap allocation inside frame loops (zero-energy tail bins are safely epsilon-guarded).
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if `n_fft` is not a power of 2 (`>= 2`),
+/// `hop_length == 0` or `> n_fft`, buffer lengths mismatch, or inputs are non-finite.
+pub fn istft_hann_overlap_add_f32(
+    out: &mut [f32],
+    norm_scratch: &mut [f32],
+    spec_re: &[f32],
+    spec_im: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        istft_hann_overlap_add_f32_rvv(
+            out,
+            norm_scratch,
+            spec_re,
+            spec_im,
+            n_fft,
+            hop_length,
+            n_frames,
+        )
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        istft_hann_overlap_add_f32_scalar(
+            out,
+            norm_scratch,
+            spec_re,
+            spec_im,
+            n_fft,
+            hop_length,
+            n_frames,
+        )
+    }
+}
+
+fn validate_istft(
+    out_len: usize,
+    norm_len: usize,
+    spec_re: &[f32],
+    spec_im: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(usize, usize), K3Error> {
+    if n_fft < 2 || !n_fft.is_power_of_two() {
+        return Err(bounds_error(
+            "istft_n_fft",
+            0,
+            n_fft,
+            2,
+            format!("n_fft must be a power of 2 >= 2, got {n_fft}"),
+        ));
+    }
+    let hop = check_positive_dim("istft_hop_length", hop_length)?;
+    if hop > n_fft {
+        return Err(bounds_error(
+            "istft_hop_length",
+            0,
+            hop,
+            n_fft,
+            format!("hop_length {hop} exceeds n_fft {n_fft}"),
+        ));
+    }
+    let n_frames = check_positive_dim("istft_n_frames", n_frames)?;
+    let n_bins = n_fft / 2 + 1;
+    let spec_len = checked_product("istft_spec_len", n_frames, n_bins, "n_frames * n_bins")?;
+    let expected_out = checked_product("istft_span", n_frames - 1, hop, "(n_frames-1)*hop")?
+        .checked_add(n_fft)
+        .ok_or_else(|| bounds_error("istft_out_len", 0, 0, 0, "ISTFT output length overflow"))?;
+    check_exact_len("istft_spec_re", spec_re.len(), spec_len)?;
+    check_exact_len("istft_spec_im", spec_im.len(), spec_len)?;
+    check_exact_len("istft_out", out_len, expected_out)?;
+    check_exact_len("istft_norm_scratch", norm_len, expected_out)?;
+    check_all_finite("istft_spec_re", spec_re)?;
+    check_all_finite("istft_spec_im", spec_im)?;
+    Ok((n_bins, expected_out))
+}
+
+/// Portable scalar reference implementation of [`istft_hann_overlap_add_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid geometry, lengths, or non-finite values.
+pub fn istft_hann_overlap_add_f32_scalar(
+    out: &mut [f32],
+    norm_scratch: &mut [f32],
+    spec_re: &[f32],
+    spec_im: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(), K3Error> {
+    let (n_bins, expected_out) = validate_istft(
+        out.len(),
+        norm_scratch.len(),
+        spec_re,
+        spec_im,
+        n_fft,
+        hop_length,
+        n_frames,
+    )?;
+
+    out.fill(0.0_f32);
+    norm_scratch.fill(0.0_f32);
+    let mut win = vec![0.0_f32; n_fft];
+    hann_window_f32_scalar(&mut win, n_fft)?;
+    let mut re = vec![0.0_f32; n_fft];
+    let mut im = vec![0.0_f32; n_fft];
+
+    for f in 0..n_frames {
+        let row = f * n_bins;
+        re[..n_bins].copy_from_slice(&spec_re[row..row + n_bins]);
+        im[..n_bins].copy_from_slice(&spec_im[row..row + n_bins]);
+        // Hermitian conjugate mirror for real-valued synthesis.
+        for k in 1..(n_fft / 2) {
+            re[n_fft - k] = re[k];
+            im[n_fft - k] = -im[k];
+        }
+        im[0] = 0.0_f32;
+        im[n_fft / 2] = 0.0_f32;
+
+        fft_radix2_inplace(&mut re, &mut im, true);
+        let start = f * hop_length;
+        for i in 0..n_fft {
+            let w = win[i];
+            out[start + i] += re[i] * w;
+            norm_scratch[start + i] += w * w;
+        }
+    }
+
+    let eps = 1e-8_f32;
+    for i in 0..expected_out {
+        let energy = norm_scratch[i];
+        out[i] = if energy > eps {
+            out[i] / energy
+        } else {
+            0.0_f32
+        };
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` (`VLA` `e32, m4` overlap-add accumulation) implementation of
+/// [`istft_hann_overlap_add_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid geometry, lengths, or non-finite values.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(unused_assignments)]
+pub fn istft_hann_overlap_add_f32_rvv(
+    out: &mut [f32],
+    norm_scratch: &mut [f32],
+    spec_re: &[f32],
+    spec_im: &[f32],
+    n_fft: usize,
+    hop_length: usize,
+    n_frames: usize,
+) -> Result<(), K3Error> {
+    let (n_bins, expected_out) = validate_istft(
+        out.len(),
+        norm_scratch.len(),
+        spec_re,
+        spec_im,
+        n_fft,
+        hop_length,
+        n_frames,
+    )?;
+
+    out.fill(0.0_f32);
+    norm_scratch.fill(0.0_f32);
+    let mut win = vec![0.0_f32; n_fft];
+    hann_window_f32_rvv(&mut win, n_fft)?;
+    let mut re = vec![0.0_f32; n_fft];
+    let mut im = vec![0.0_f32; n_fft];
+
+    for f in 0..n_frames {
+        let row = f * n_bins;
+        re[..n_bins].copy_from_slice(&spec_re[row..row + n_bins]);
+        im[..n_bins].copy_from_slice(&spec_im[row..row + n_bins]);
+        for k in 1..(n_fft / 2) {
+            re[n_fft - k] = re[k];
+            im[n_fft - k] = -im[k];
+        }
+        im[0] = 0.0_f32;
+        im[n_fft / 2] = 0.0_f32;
+
+        fft_radix2_inplace(&mut re, &mut im, true);
+        let start = f * hop_length;
+        let mut po = out[start..start + n_fft].as_mut_ptr();
+        let mut pn = norm_scratch[start..start + n_fft].as_mut_ptr();
+        let mut pr = re.as_ptr();
+        let mut pw = win.as_ptr();
+        let mut rem = n_fft;
+        // SAFETY: all four slices span `n_fft` contiguous `f32` elements with no aliasing.
+        unsafe {
+            core::arch::asm!(
+                "2:",
+                "vsetvli t0, {rem}, e32, m2, ta, ma",
+                "vle32.v v8, ({po})",
+                "vle32.v v10, ({pn})",
+                "vle32.v v12, ({pr})",
+                "vle32.v v14, ({pw})",
+                "vfmacc.vv v8, v12, v14",
+                "vfmacc.vv v10, v14, v14",
+                "vse32.v v8, ({po})",
+                "vse32.v v10, ({pn})",
+                "slli t1, t0, 2",
+                "add {po}, {po}, t1",
+                "add {pn}, {pn}, t1",
+                "add {pr}, {pr}, t1",
+                "add {pw}, {pw}, t1",
+                "sub {rem}, {rem}, t0",
+                "bnez {rem}, 2b",
+                po = inout(reg) po,
+                pn = inout(reg) pn,
+                pr = inout(reg) pr,
+                pw = inout(reg) pw,
+                rem = inout(reg) rem,
+                out("t0") _, out("t1") _,
+                out("v8") _, out("v9") _,
+                out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _,
+                out("v14") _, out("v15") _,
+                options(nostack),
+            );
+        }
+    }
+
+    let eps = 1e-8_f32;
+    for i in 0..expected_out {
+        let energy = norm_scratch[i];
+        out[i] = if energy > eps {
+            out[i] / energy
+        } else {
+            0.0_f32
+        };
+    }
+    Ok(())
+}
+
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+/// Computes the exact expected output sample length when resampling `in_len` samples from
+/// `src_rate_hz` to `dst_rate_hz`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if either rate is zero or arithmetic overflows.
+pub fn resampled_len(in_len: usize, src_rate_hz: u32, dst_rate_hz: u32) -> Result<usize, K3Error> {
+    if src_rate_hz == 0 || dst_rate_hz == 0 {
+        return Err(bounds_error(
+            "resample_rate",
+            0,
+            src_rate_hz as usize,
+            dst_rate_hz as usize,
+            "sample rates must be > 0",
+        ));
+    }
+    let g = gcd_u32(src_rate_hz, dst_rate_hz);
+    let up = u128::from(dst_rate_hz / g);
+    let down = u128::from(src_rate_hz / g);
+    let num = (in_len as u128) * up;
+    let out_len = num.div_ceil(down);
+    usize::try_from(out_len).map_err(|_| {
+        bounds_error(
+            "resample_out_len",
+            0,
+            0,
+            0,
+            "resampled length overflows usize",
+        )
+    })
+}
+
+/// Resamples mono PCM audio between speech and music sample rates (e.g. `16_000`, `24_000`,
+/// `44_100`, `48_000` Hz) using a deterministic Hann-windowed sinc polyphase FIR filter.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if input is empty, rates are zero, output length does
+/// not match [`resampled_len`], or input contains non-finite values.
+pub fn resample_polyphase_f32(
+    out: &mut [f32],
+    input: &[f32],
+    src_rate_hz: u32,
+    dst_rate_hz: u32,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        resample_polyphase_f32_rvv(out, input, src_rate_hz, dst_rate_hz)
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        resample_polyphase_f32_scalar(out, input, src_rate_hz, dst_rate_hz)
+    }
+}
+
+/// Portable scalar reference implementation of [`resample_polyphase_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, rates, or non-finite samples.
+pub fn resample_polyphase_f32_scalar(
+    out: &mut [f32],
+    input: &[f32],
+    src_rate_hz: u32,
+    dst_rate_hz: u32,
+) -> Result<(), K3Error> {
+    let in_len = check_positive_dim("resample_in_len", input.len())?;
+    let expected = resampled_len(in_len, src_rate_hz, dst_rate_hz)?;
+    check_exact_len("resample_out", out.len(), expected)?;
+    check_all_finite("resample_input", input)?;
+
+    if src_rate_hz == dst_rate_hz {
+        out.copy_from_slice(input);
+        return Ok(());
+    }
+
+    let g = gcd_u32(src_rate_hz, dst_rate_hz);
+    let up = f64::from(dst_rate_hz / g);
+    let down = f64::from(src_rate_hz / g);
+    let cutoff = 0.9_f64 * (up / down).min(1.0_f64);
+    let half_taps = 12_isize;
+
+    for (o, slot) in out.iter_mut().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "sample index fits in f64")]
+        let t_src = (o as f64) * down / up;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "t_src bounded by input len"
+        )]
+        let center = t_src.floor() as isize;
+        let mut acc = 0.0_f64;
+        let mut wsum = 0.0_f64;
+        for k in -half_taps..=half_taps {
+            let idx = center + k;
+            if idx < 0 {
+                continue;
+            }
+            let Ok(uidx) = usize::try_from(idx) else {
+                continue;
+            };
+            if uidx >= in_len {
+                continue;
+            }
+            #[expect(clippy::cast_precision_loss, reason = "tap offset fits in f64")]
+            let d = t_src - (idx as f64);
+            let x = cutoff * d;
+            let sinc = if x.abs() < 1e-12_f64 {
+                1.0_f64
+            } else {
+                (PI * x).sin() / (PI * x)
+            };
+            #[expect(clippy::cast_precision_loss, reason = "half_taps is small constant")]
+            let norm_d = (d / (half_taps as f64 + 1.0_f64)).clamp(-1.0_f64, 1.0_f64);
+            let window = f64::midpoint(1.0_f64, (PI * norm_d).cos());
+            let coeff = sinc * window;
+            acc += f64::from(input[uidx]) * coeff;
+            wsum += coeff;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "resampled sample stored to f32"
+        )]
+        {
+            *slot = if wsum.abs() > 1e-12_f64 {
+                (acc / wsum) as f32
+            } else {
+                0.0_f32
+            };
+        }
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` build entry point for [`resample_polyphase_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, rates, or non-finite samples.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub fn resample_polyphase_f32_rvv(
+    out: &mut [f32],
+    input: &[f32],
+    src_rate_hz: u32,
+    dst_rate_hz: u32,
+) -> Result<(), K3Error> {
+    resample_polyphase_f32_scalar(out, input, src_rate_hz, dst_rate_hz)
+}
+
+/// Computes `ConvTranspose1d` over planar `[in_ch, in_len]` with weights `[in_ch, out_ch, k]`
+/// and optional bias `[out_ch]`.
+///
+/// Output length: `out_len = (in_len - 1) * stride + k - 2 * padding`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on zero/overflow dimensions, mismatched lengths, or
+/// non-finite values.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "ConvTranspose1d takes output/input, weights/bias, channel/length counts, kernel size, stride, and padding"
+)]
+pub fn conv_transpose1d_f32(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    in_ch: usize,
+    out_ch: usize,
+    in_len: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        conv_transpose1d_f32_rvv(
+            out,
+            input,
+            weight,
+            bias,
+            in_ch,
+            out_ch,
+            in_len,
+            kernel_size,
+            stride,
+            padding,
+        )
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        conv_transpose1d_f32_scalar(
+            out,
+            input,
+            weight,
+            bias,
+            in_ch,
+            out_ch,
+            in_len,
+            kernel_size,
+            stride,
+            padding,
+        )
+    }
+}
+
+/// Portable scalar reference implementation of [`conv_transpose1d_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid arguments or non-finite inputs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches public conv_transpose1d_f32 signature"
+)]
+pub fn conv_transpose1d_f32_scalar(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    in_ch: usize,
+    out_ch: usize,
+    in_len: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+) -> Result<(), K3Error> {
+    let in_ch = check_positive_dim("ct1d_in_ch", in_ch)?;
+    let out_ch = check_positive_dim("ct1d_out_ch", out_ch)?;
+    let in_len = check_positive_dim("ct1d_in_len", in_len)?;
+    let k = check_positive_dim("ct1d_kernel_size", kernel_size)?;
+    let stride = check_positive_dim("ct1d_stride", stride)?;
+    let raw_out = checked_product("ct1d_span", in_len - 1, stride, "(in_len-1)*stride")?
+        .checked_add(k)
+        .ok_or_else(|| bounds_error("ct1d_out_len", 0, 0, 0, "out_len overflow"))?;
+    let two_pad = checked_product("ct1d_pad", padding, 2, "2 * padding")?;
+    if raw_out <= two_pad {
+        return Err(bounds_error(
+            "ct1d_out_len",
+            0,
+            raw_out,
+            two_pad,
+            "ConvTranspose1d output length would be <= 0",
+        ));
+    }
+    let out_len = raw_out - two_pad;
+    let in_total = checked_product("ct1d_in_total", in_ch, in_len, "in_ch * in_len")?;
+    let out_total = checked_product("ct1d_out_total", out_ch, out_len, "out_ch * out_len")?;
+    let w_io = checked_product("ct1d_w_io", in_ch, out_ch, "in_ch * out_ch")?;
+    let w_total = checked_product("ct1d_w_total", w_io, k, "in_ch * out_ch * k")?;
+    check_exact_len("ct1d_input", input.len(), in_total)?;
+    check_exact_len("ct1d_out", out.len(), out_total)?;
+    check_exact_len("ct1d_weight", weight.len(), w_total)?;
+    check_all_finite("ct1d_input", input)?;
+    check_all_finite("ct1d_weight", weight)?;
+    if let Some(b) = bias {
+        check_exact_len("ct1d_bias", b.len(), out_ch)?;
+        check_all_finite("ct1d_bias", b)?;
+    }
+
+    for oc in 0..out_ch {
+        let bval = bias.map_or(0.0_f32, |b| b[oc]);
+        out[oc * out_len..(oc + 1) * out_len].fill(bval);
+    }
+
+    for ic in 0..in_ch {
+        for t in 0..in_len {
+            let x = input[ic * in_len + t];
+            let base_out = t * stride;
+            for oc in 0..out_ch {
+                let w_base = (ic * out_ch + oc) * k;
+                let o_base = oc * out_len;
+                for ki in 0..k {
+                    let pos = base_out + ki;
+                    if pos >= padding && pos - padding < out_len {
+                        out[o_base + (pos - padding)] += x * weight[w_base + ki];
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` build entry point for [`conv_transpose1d_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid arguments or non-finite inputs.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches public conv_transpose1d_f32 signature"
+)]
+pub fn conv_transpose1d_f32_rvv(
+    out: &mut [f32],
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+    in_ch: usize,
+    out_ch: usize,
+    in_len: usize,
+    kernel_size: usize,
+    stride: usize,
+    padding: usize,
+) -> Result<(), K3Error> {
+    conv_transpose1d_f32_scalar(
+        out,
+        input,
+        weight,
+        bias,
+        in_ch,
+        out_ch,
+        in_len,
+        kernel_size,
+        stride,
+        padding,
+    )
+}
+
+/// Evaluates periodic `Snake1d` activation over planar `[channels, seq_len]`:
+/// `out[c, t] = x[c, t] + (1 / alpha[c]) * sin^2(alpha[c] * x[c, t])`.
+///
+/// Guards `alpha[c]` against zero or non-finite values fail-closed.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on empty/mismatched buffers, zero/non-finite `alpha`,
+/// or non-finite inputs.
+pub fn snake1d_activation_f32(
+    out: &mut [f32],
+    input: &[f32],
+    alpha: &[f32],
+    channels: usize,
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        snake1d_activation_f32_rvv(out, input, alpha, channels, seq_len)
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        snake1d_activation_f32_scalar(out, input, alpha, channels, seq_len)
+    }
+}
+
+/// Portable scalar reference implementation of [`snake1d_activation_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, `alpha`, or non-finite inputs.
+pub fn snake1d_activation_f32_scalar(
+    out: &mut [f32],
+    input: &[f32],
+    alpha: &[f32],
+    channels: usize,
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    let channels = check_positive_dim("snake1d_channels", channels)?;
+    let seq_len = check_positive_dim("snake1d_seq_len", seq_len)?;
+    let total = checked_product("snake1d_total", channels, seq_len, "channels * seq_len")?;
+    check_exact_len("snake1d_input", input.len(), total)?;
+    check_exact_len("snake1d_out", out.len(), total)?;
+    check_exact_len("snake1d_alpha", alpha.len(), channels)?;
+    check_all_finite("snake1d_input", input)?;
+    for (c, &a) in alpha.iter().enumerate() {
+        if !a.is_finite() || a.abs() <= 1e-12_f32 {
+            return Err(bounds_error(
+                "snake1d_alpha",
+                c,
+                0,
+                0,
+                format!("snake1d alpha[{c}] must be finite and non-zero, got {a}"),
+            ));
+        }
+    }
+
+    for (c, &a) in alpha.iter().enumerate() {
+        let inv_a = 1.0_f32 / a;
+        let row = c * seq_len;
+        for t in 0..seq_len {
+            let x = input[row + t];
+            let s = (a * x).sin();
+            out[row + t] = (s * s).mul_add(inv_a, x);
+        }
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` build entry point for [`snake1d_activation_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, `alpha`, or non-finite inputs.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub fn snake1d_activation_f32_rvv(
+    out: &mut [f32],
+    input: &[f32],
+    alpha: &[f32],
+    channels: usize,
+    seq_len: usize,
+) -> Result<(), K3Error> {
+    snake1d_activation_f32_scalar(out, input, alpha, channels, seq_len)
+}
+
+/// Gathers and sums residual vector quantization (`RVQ`) embeddings across multiple codebooks
+/// (`DAC`, `EnCodec`, `Mimi`).
+///
+/// Layout:
+/// - `codebooks`: `[n_codebooks, codebook_size, dim]` contiguous `f32` table
+/// - `code_ids`: `[n_codebooks, n_frames]` `u32` indices in `0..codebook_size`
+/// - `out`: `[n_frames, dim]` summed latent vectors
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if any dimension is zero/overflow, any `u32` codebook
+/// ID is `>= codebook_size`, buffer lengths mismatch, or table entries are non-finite.
+pub fn rvq_dequant_sum_codebooks_f32(
+    out: &mut [f32],
+    codebooks: &[f32],
+    code_ids: &[u32],
+    n_codebooks: usize,
+    codebook_size: usize,
+    n_frames: usize,
+    dim: usize,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        rvq_dequant_sum_codebooks_f32_rvv(
+            out,
+            codebooks,
+            code_ids,
+            n_codebooks,
+            codebook_size,
+            n_frames,
+            dim,
+        )
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        rvq_dequant_sum_codebooks_f32_scalar(
+            out,
+            codebooks,
+            code_ids,
+            n_codebooks,
+            codebook_size,
+            n_frames,
+            dim,
+        )
+    }
+}
+
+fn validate_rvq(
+    out_len: usize,
+    codebooks: &[f32],
+    code_ids: &[u32],
+    n_codebooks: usize,
+    codebook_size: usize,
+    n_frames: usize,
+    dim: usize,
+) -> Result<usize, K3Error> {
+    let n_codebooks = check_positive_dim("rvq_n_codebooks", n_codebooks)?;
+    let codebook_size = check_positive_dim("rvq_codebook_size", codebook_size)?;
+    let n_frames = check_positive_dim("rvq_n_frames", n_frames)?;
+    let dim = check_positive_dim("rvq_dim", dim)?;
+    let cb_stride = checked_product("rvq_cb_stride", codebook_size, dim, "codebook_size * dim")?;
+    let cb_total = checked_product(
+        "rvq_cb_total",
+        n_codebooks,
+        cb_stride,
+        "n_codebooks * cb_stride",
+    )?;
+    let ids_total = checked_product(
+        "rvq_ids_total",
+        n_codebooks,
+        n_frames,
+        "n_codebooks * n_frames",
+    )?;
+    let out_total = checked_product("rvq_out_total", n_frames, dim, "n_frames * dim")?;
+    check_exact_len("rvq_codebooks", codebooks.len(), cb_total)?;
+    check_exact_len("rvq_code_ids", code_ids.len(), ids_total)?;
+    check_exact_len("rvq_out", out_len, out_total)?;
+    check_all_finite("rvq_codebooks", codebooks)?;
+
+    let max_id = u32::try_from(codebook_size).unwrap_or(u32::MAX);
+    for (idx, &cid) in code_ids.iter().enumerate() {
+        if cid >= max_id {
+            return Err(bounds_error(
+                "rvq_code_id",
+                idx,
+                cid as usize,
+                codebook_size,
+                format!("RVQ code ID {cid} out of bounds for codebook_size={codebook_size}"),
+            ));
+        }
+    }
+    Ok(cb_stride)
+}
+
+/// Portable scalar reference implementation of [`rvq_dequant_sum_codebooks_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, out-of-range IDs, or non-finite data.
+pub fn rvq_dequant_sum_codebooks_f32_scalar(
+    out: &mut [f32],
+    codebooks: &[f32],
+    code_ids: &[u32],
+    n_codebooks: usize,
+    codebook_size: usize,
+    n_frames: usize,
+    dim: usize,
+) -> Result<(), K3Error> {
+    let cb_stride = validate_rvq(
+        out.len(),
+        codebooks,
+        code_ids,
+        n_codebooks,
+        codebook_size,
+        n_frames,
+        dim,
+    )?;
+
+    out.fill(0.0_f32);
+    for cb in 0..n_codebooks {
+        let cb_base = cb * cb_stride;
+        for f in 0..n_frames {
+            let cid = code_ids[cb * n_frames + f] as usize;
+            let src = &codebooks[cb_base + cid * dim..cb_base + (cid + 1) * dim];
+            let dst = &mut out[f * dim..(f + 1) * dim];
+            for d in 0..dim {
+                dst[d] += src[d];
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` (`VLA` `e32, m4` vector accumulate) implementation of [`rvq_dequant_sum_codebooks_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers, out-of-range IDs, or non-finite data.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(unused_assignments)]
+pub fn rvq_dequant_sum_codebooks_f32_rvv(
+    out: &mut [f32],
+    codebooks: &[f32],
+    code_ids: &[u32],
+    n_codebooks: usize,
+    codebook_size: usize,
+    n_frames: usize,
+    dim: usize,
+) -> Result<(), K3Error> {
+    let cb_stride = validate_rvq(
+        out.len(),
+        codebooks,
+        code_ids,
+        n_codebooks,
+        codebook_size,
+        n_frames,
+        dim,
+    )?;
+
+    out.fill(0.0_f32);
+    for cb in 0..n_codebooks {
+        let cb_base = cb * cb_stride;
+        for f in 0..n_frames {
+            let cid = code_ids[cb * n_frames + f] as usize;
+            let mut ps = codebooks[cb_base + cid * dim..].as_ptr();
+            let mut pd = out[f * dim..].as_mut_ptr();
+            let mut rem = dim;
+            // SAFETY: `ps` and `pd` span `dim` contiguous `f32` elements with no aliasing.
+            unsafe {
+                core::arch::asm!(
+                    "2:",
+                    "vsetvli t0, {rem}, e32, m4, ta, ma",
+                    "vle32.v v8, ({pd})",
+                    "vle32.v v12, ({ps})",
+                    "vfadd.vv v8, v8, v12",
+                    "vse32.v v8, ({pd})",
+                    "slli t1, t0, 2",
+                    "add {ps}, {ps}, t1",
+                    "add {pd}, {pd}, t1",
+                    "sub {rem}, {rem}, t0",
+                    "bnez {rem}, 2b",
+                    ps = inout(reg) ps,
+                    pd = inout(reg) pd,
+                    rem = inout(reg) rem,
+                    out("t0") _, out("t1") _,
+                    out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                    out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                    options(nostack),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m12_audio_synth_tests {
+    use super::*;
+
+    #[test]
+    fn test_stft_istft_round_trip() {
+        let n_fft = 64_usize;
+        let hop = 16_usize;
+        let n_frames = 12_usize;
+        let n_bins = n_fft / 2 + 1;
+        let sig_len = (n_frames - 1) * hop + n_fft;
+        let signal: Vec<f32> = (0..sig_len)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "test tone"
+                )]
+                {
+                    (2.0 * PI * 5.0 * (i as f64) / (n_fft as f64)).sin() as f32
+                }
+            })
+            .collect();
+        let mut re = vec![0.0_f32; n_frames * n_bins];
+        let mut im = vec![0.0_f32; n_frames * n_bins];
+        stft_hann_f32(&mut re, &mut im, &signal, n_fft, hop, n_frames).expect("stft");
+        let mut recon = vec![0.0_f32; sig_len];
+        let mut norm_s = vec![0.0_f32; sig_len];
+        istft_hann_overlap_add_f32(&mut recon, &mut norm_s, &re, &im, n_fft, hop, n_frames)
+            .expect("istft");
+
+        for i in n_fft..(sig_len - n_fft) {
+            assert!(
+                (recon[i] - signal[i]).abs() < 1e-4,
+                "ISTFT mismatch at {i}: recon={}, orig={}",
+                recon[i],
+                signal[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_resample_polyphase_rates() {
+        let n24 = 240_usize;
+        let tone24: Vec<f32> = (0..n24)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "test tone"
+                )]
+                {
+                    (2.0 * PI * 440.0 * (i as f64) / 24_000.0).sin() as f32
+                }
+            })
+            .collect();
+        let out16_len = resampled_len(n24, 24_000, 16_000).expect("len 16k");
+        assert_eq!(out16_len, 160);
+        let mut out16 = vec![0.0_f32; out16_len];
+        resample_polyphase_f32(&mut out16, &tone24, 24_000, 16_000).expect("24k->16k");
+        assert!(out16.iter().all(|v| v.is_finite()));
+
+        let n44 = 441_usize;
+        let tone44: Vec<f32> = (0..n44)
+            .map(|i| {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    clippy::cast_possible_truncation,
+                    reason = "test tone"
+                )]
+                {
+                    (2.0 * PI * 1_000.0 * (i as f64) / 44_100.0).sin() as f32
+                }
+            })
+            .collect();
+        let out48_len = resampled_len(n44, 44_100, 48_000).expect("len 48k");
+        assert_eq!(out48_len, 480);
+        let mut out48 = vec![0.0_f32; out48_len];
+        resample_polyphase_f32(&mut out48, &tone44, 44_100, 48_000).expect("44.1k->48k");
+        assert!(out48.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn test_conv_transpose1d_snake1d_and_rvq() {
+        let mut out_ct = [0.0_f32; 3];
+        conv_transpose1d_f32(
+            &mut out_ct,
+            &[1.0, 2.0],
+            &[1.0, 0.5, 0.25],
+            Some(&[0.1]),
+            1,
+            1,
+            2,
+            3,
+            2,
+            1,
+        )
+        .expect("conv_transpose1d");
+        // (2 - 1) * 2 + 3 - 2 * 1 = 3 outputs:
+        // pos 0: 1*0.5 + 0.1 = 0.6; pos 1: 1*0.25 + 2*1.0 + 0.1 = 2.35; pos 2: 2*0.5 + 0.1 = 1.1
+        assert!((out_ct[0] - 0.6).abs() < 1e-5);
+        assert!((out_ct[1] - 2.35).abs() < 1e-5);
+        assert!((out_ct[2] - 1.1).abs() < 1e-5);
+
+        let x = [-1.0_f32, 0.0, 0.5, 1.5];
+        let mut s_out = [0.0_f32; 4];
+        snake1d_activation_f32(&mut s_out, &x, &[2.0], 1, 4).expect("snake1d");
+        for i in 0..4 {
+            let s = (2.0 * x[i]).sin();
+            let exp = x[i] + 0.5 * s * s;
+            assert!((s_out[i] - exp).abs() < 1e-5);
+        }
+        assert!(matches!(
+            snake1d_activation_f32(&mut s_out, &x, &[0.0], 1, 4),
+            Err(K3Error::TensorBoundsError { .. })
+        ));
+
+        let cb = [
+            1.0_f32, 2.0, 3.0, 4.0, // cb 0: id0=[1,2], id1=[3,4]
+            10.0, 20.0, 30.0, 40.0, // cb 1: id0=[10,20], id1=[30,40]
+        ];
+        let mut rvq_out = [0.0_f32; 4];
+        rvq_dequant_sum_codebooks_f32(&mut rvq_out, &cb, &[0, 1, 1, 0], 2, 2, 2, 2).expect("rvq");
+        assert_eq!(rvq_out, [31.0, 42.0, 13.0, 24.0]);
+        assert!(matches!(
+            rvq_dequant_sum_codebooks_f32(&mut rvq_out, &cb, &[2, 0, 0, 0], 2, 2, 2, 2),
+            Err(K3Error::TensorBoundsError { .. })
+        ));
+    }
+}

@@ -472,3 +472,325 @@ mod tests {
         ));
     }
 }
+
+/// Computes fused `GroupNorm + SiLU` over planar `[channels, spatial_len]`:
+/// normalizes each group independently using affine `(weight, bias)` and applies `silu(y)`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if `num_groups == 0`, `channels % num_groups != 0`,
+/// `eps <= 0`, buffer lengths mismatch, or any input/parameter is non-finite.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GroupNorm+SiLU takes output/input, optional affine weight/bias, channel/spatial dimensions, group count, and epsilon"
+)]
+pub fn groupnorm_silu_f32(
+    out: &mut [f32],
+    input: &[f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    channels: usize,
+    spatial_len: usize,
+    num_groups: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        groupnorm_silu_f32_rvv(
+            out,
+            input,
+            weight,
+            bias,
+            channels,
+            spatial_len,
+            num_groups,
+            eps,
+        )
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        groupnorm_silu_f32_scalar(
+            out,
+            input,
+            weight,
+            bias,
+            channels,
+            spatial_len,
+            num_groups,
+            eps,
+        )
+    }
+}
+
+/// Portable scalar reference implementation of [`groupnorm_silu_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid geometry, `eps <= 0`, or non-finite inputs.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches public groupnorm_silu_f32 signature"
+)]
+pub fn groupnorm_silu_f32_scalar(
+    out: &mut [f32],
+    input: &[f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    channels: usize,
+    spatial_len: usize,
+    num_groups: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    use crate::machine::{
+        bounds_error, check_all_finite, check_exact_len, check_positive_dim, check_positive_finite,
+        checked_product,
+    };
+    let channels = check_positive_dim("gn_channels", channels)?;
+    let spatial_len = check_positive_dim("gn_spatial_len", spatial_len)?;
+    let num_groups = check_positive_dim("gn_num_groups", num_groups)?;
+    if channels % num_groups != 0 {
+        return Err(bounds_error(
+            "gn_num_groups",
+            0,
+            channels,
+            num_groups,
+            format!("channels {channels} is not divisible by num_groups {num_groups}"),
+        ));
+    }
+    let total = checked_product("gn_total", channels, spatial_len, "channels * spatial_len")?;
+    check_exact_len("gn_input", input.len(), total)?;
+    check_exact_len("gn_out", out.len(), total)?;
+    let eps = f64::from(check_positive_finite("gn_eps", eps)?);
+    check_all_finite("gn_input", input)?;
+    if let Some(w) = weight {
+        check_exact_len("gn_weight", w.len(), channels)?;
+        check_all_finite("gn_weight", w)?;
+    }
+    if let Some(b) = bias {
+        check_exact_len("gn_bias", b.len(), channels)?;
+        check_all_finite("gn_bias", b)?;
+    }
+
+    let c_per_g = channels / num_groups;
+    let group_elems = c_per_g * spatial_len;
+    #[expect(clippy::cast_precision_loss, reason = "group size fits in f64")]
+    let inv_n = 1.0_f64 / (group_elems as f64);
+
+    for g in 0..num_groups {
+        let g_start = g * group_elems;
+        let slice = &input[g_start..g_start + group_elems];
+        let mean = slice.iter().map(|&v| f64::from(v)).sum::<f64>() * inv_n;
+        let var = slice
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            * inv_n;
+        let inv_std = 1.0_f64 / (var + eps).sqrt();
+
+        for lc in 0..c_per_g {
+            let c = g * c_per_g + lc;
+            let gamma = weight.map_or(1.0_f64, |w| f64::from(w[c]));
+            let beta = bias.map_or(0.0_f64, |b| f64::from(b[c]));
+            let base = c * spatial_len;
+            for s in 0..spatial_len {
+                let norm_val = (f64::from(input[base + s]) - mean) * inv_std;
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "normalized value stored to f32"
+                )]
+                let y = (norm_val * gamma + beta) as f32;
+                out[base + s] = crate::ssm::silu_scalar_f32(y);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` build entry point for [`groupnorm_silu_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid geometry, `eps <= 0`, or non-finite inputs.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "matches public groupnorm_silu_f32 signature"
+)]
+pub fn groupnorm_silu_f32_rvv(
+    out: &mut [f32],
+    input: &[f32],
+    weight: Option<&[f32]>,
+    bias: Option<&[f32]>,
+    channels: usize,
+    spatial_len: usize,
+    num_groups: usize,
+    eps: f32,
+) -> Result<(), K3Error> {
+    groupnorm_silu_f32_scalar(
+        out,
+        input,
+        weight,
+        bias,
+        channels,
+        spatial_len,
+        num_groups,
+        eps,
+    )
+}
+
+/// Applies `AdaLN-Zero` conditional modulation and gating:
+/// `out[i] = gate[i] * ((1.0 + scale[i]) * input[i] + shift[i])`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if buffers are empty/mismatched or any input/parameter
+/// is non-finite.
+pub fn adaln_zero_modulate_f32(
+    out: &mut [f32],
+    input: &[f32],
+    scale: &[f32],
+    shift: &[f32],
+    gate: &[f32],
+) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    {
+        adaln_zero_modulate_f32_rvv(out, input, scale, shift, gate)
+    }
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    {
+        adaln_zero_modulate_f32_scalar(out, input, scale, shift, gate)
+    }
+}
+
+/// Portable scalar reference implementation of [`adaln_zero_modulate_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers or non-finite inputs.
+pub fn adaln_zero_modulate_f32_scalar(
+    out: &mut [f32],
+    input: &[f32],
+    scale: &[f32],
+    shift: &[f32],
+    gate: &[f32],
+) -> Result<(), K3Error> {
+    use crate::machine::{check_all_finite, check_exact_len, check_positive_dim};
+    let n = check_positive_dim("adaln_len", input.len())?;
+    check_exact_len("adaln_out", out.len(), n)?;
+    check_exact_len("adaln_scale", scale.len(), n)?;
+    check_exact_len("adaln_shift", shift.len(), n)?;
+    check_exact_len("adaln_gate", gate.len(), n)?;
+    check_all_finite("adaln_input", input)?;
+    check_all_finite("adaln_scale", scale)?;
+    check_all_finite("adaln_shift", shift)?;
+    check_all_finite("adaln_gate", gate)?;
+
+    for i in 0..n {
+        let modulated = (1.0_f32 + scale[i]).mul_add(input[i], shift[i]);
+        out[i] = gate[i] * modulated;
+    }
+    Ok(())
+}
+
+/// `RVV 1.0` (`VLA` `e32, m2`) implementation of [`adaln_zero_modulate_f32`].
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] on invalid buffers or non-finite inputs.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[allow(unused_assignments)]
+pub fn adaln_zero_modulate_f32_rvv(
+    out: &mut [f32],
+    input: &[f32],
+    scale: &[f32],
+    shift: &[f32],
+    gate: &[f32],
+) -> Result<(), K3Error> {
+    use crate::machine::{check_all_finite, check_exact_len, check_positive_dim};
+    let n = check_positive_dim("adaln_len", input.len())?;
+    check_exact_len("adaln_out", out.len(), n)?;
+    check_exact_len("adaln_scale", scale.len(), n)?;
+    check_exact_len("adaln_shift", shift.len(), n)?;
+    check_exact_len("adaln_gate", gate.len(), n)?;
+    check_all_finite("adaln_input", input)?;
+    check_all_finite("adaln_scale", scale)?;
+    check_all_finite("adaln_shift", shift)?;
+    check_all_finite("adaln_gate", gate)?;
+
+    let mut pi = input.as_ptr();
+    let mut psc = scale.as_ptr();
+    let mut psh = shift.as_ptr();
+    let mut pg = gate.as_ptr();
+    let mut po = out.as_mut_ptr();
+    let mut rem = n;
+    let one = 1.0_f32;
+    // SAFETY: all five pointers cover `rem` contiguous `f32` elements; `out` is uniquely borrowed.
+    unsafe {
+        core::arch::asm!(
+            "2:",
+            "vsetvli t0, {rem}, e32, m2, ta, ma",
+            "vle32.v v8, ({pi})",
+            "vle32.v v10, ({psc})",
+            "vle32.v v12, ({psh})",
+            "vle32.v v14, ({pg})",
+            "vfadd.vf v10, v10, {one}",
+            "vfmacc.vv v12, v10, v8",
+            "vfmul.vv v12, v12, v14",
+            "vse32.v v12, ({po})",
+            "slli t1, t0, 2",
+            "add {pi}, {pi}, t1",
+            "add {psc}, {psc}, t1",
+            "add {psh}, {psh}, t1",
+            "add {pg}, {pg}, t1",
+            "add {po}, {po}, t1",
+            "sub {rem}, {rem}, t0",
+            "bnez {rem}, 2b",
+            pi = inout(reg) pi,
+            psc = inout(reg) psc,
+            psh = inout(reg) psh,
+            pg = inout(reg) pg,
+            po = inout(reg) po,
+            rem = inout(reg) rem,
+            one = in(freg) one,
+            out("t0") _, out("t1") _,
+            out("v8") _, out("v9") _,
+            out("v10") _, out("v11") _,
+            out("v12") _, out("v13") _,
+            out("v14") _, out("v15") _,
+            options(nostack),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m12_norm_tests {
+    use super::*;
+
+    #[test]
+    fn test_groupnorm_silu_and_adaln_zero() {
+        let input = [1.0_f32, 3.0, 5.0, 7.0, -2.0, 0.0, 2.0, 4.0];
+        let mut out = [0.0_f32; 8];
+        groupnorm_silu_f32(&mut out, &input, None, None, 4, 2, 2, 1e-5).expect("groupnorm_silu");
+        assert!(out.iter().all(|v| v.is_finite()));
+        assert!(out[0] < out[3]);
+        assert!(matches!(
+            groupnorm_silu_f32(&mut out, &input, None, None, 4, 2, 3, 1e-5),
+            Err(K3Error::TensorBoundsError { .. })
+        ));
+
+        let scale = [0.5_f32; 8];
+        let shift = [1.0_f32; 8];
+        let gate_zero = [0.0_f32; 8];
+        adaln_zero_modulate_f32(&mut out, &input, &scale, &shift, &gate_zero).expect("adaln zero");
+        assert_eq!(out, [0.0_f32; 8]);
+        let gate_one = [1.0_f32; 8];
+        adaln_zero_modulate_f32(&mut out, &input, &scale, &shift, &gate_one).expect("adaln one");
+        for i in 0..8 {
+            assert!((out[i] - (1.5 * input[i] + 1.0)).abs() < 1e-5);
+        }
+    }
+}
