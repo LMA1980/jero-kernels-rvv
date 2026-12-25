@@ -672,7 +672,13 @@ pub fn gemm_i8_ime<F>(
             } else {
                 c = tile_dot_rvv(a, b, k_chunks);
             }
-            #[cfg(any(not(target_arch = "riscv64"), miri))]
+            #[cfg(all(target_arch = "aarch64", not(miri)))]
+            let c = {
+                let mut tile = [0_i32; TILE_C];
+                crate::aarch64_m5::tile_dot_i8mm_8x8x16(a, b, k_chunks, TILE_M, &mut tile);
+                tile
+            };
+            #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
             let c = tile_dot_scalar(a, b, k_chunks);
             issued += k_chunks as u64;
             sink(mt, nt, &c);
@@ -746,7 +752,11 @@ pub fn dot_i8_vector(a: &[i8], b: &[i8]) -> i32 {
     {
         dot_i8_rvv(a, b)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_i8_vector_aarch64(a, b)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_i8_scalar(a, b)
     }
