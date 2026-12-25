@@ -118,6 +118,7 @@ const fn i32_to_f32(val: i32) -> f32 {
     val as f32
 }
 
+#[cfg(any(test, not(target_arch = "aarch64"), miri))]
 #[inline]
 #[expect(
     clippy::cast_possible_truncation,
@@ -223,6 +224,7 @@ fn scratch_f32_elem_count(
         })
 }
 
+#[cfg(any(test, not(target_arch = "aarch64"), miri))]
 #[inline]
 fn quantize_block_q8_0_scalar(x: &[f32], blk: &mut BlockQ8_0) {
     let amax = x
@@ -404,7 +406,11 @@ pub fn quantize_row_q8_0_f32(x: &[f32], out: &mut [BlockQ8_0]) -> Result<(), K3E
         {
             quantize_block_q8_0_rvv(chunk, blk);
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            crate::aarch64_m5::quantize_block_q8_0_neon(chunk, blk);
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             quantize_block_q8_0_scalar(chunk, blk);
         }
@@ -468,6 +474,7 @@ pub fn quantize_row_q8_0_in_scope<'a>(
     Ok(blocks)
 }
 
+#[cfg(any(test, not(target_arch = "aarch64"), miri))]
 #[inline]
 fn quantize_block_q8_k_scalar(x: &[f32], blk: &mut BlockQ8K) {
     let amax = x
@@ -611,7 +618,11 @@ pub fn quantize_row_q8_k(x: &[f32], out: &mut [BlockQ8K]) -> Result<(), K3Error>
         {
             quantize_block_q8_k_rvv(chunk, blk);
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            crate::aarch64_m5::quantize_block_q8_k_neon(chunk, blk);
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             quantize_block_q8_k_scalar(chunk, blk);
         }
@@ -896,7 +907,7 @@ fn validate_q8_block_row_bytes(
 // Direct Q4_0 / Q5_0 / Q8_0 x Q8_0 block & 4-row M=1 GEMV kernels
 // ================================================================================================
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q4_0_q8_0_block_scalar(w_blk: &[u8], x_blk: &BlockQ8_0) -> f32 {
     let dw = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
@@ -931,7 +942,7 @@ fn dot_q5_0_q8_0_block_scalar(w_blk: &[u8], x_blk: &BlockQ8_0) -> f32 {
     i32_to_f32(sumi) * (dw * x_blk.d)
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q8_0_q8_0_block_scalar(w_blk: &[u8], x_blk: &BlockQ8_0) -> f32 {
     let dw = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
@@ -1427,7 +1438,11 @@ pub(crate) fn dot_q4_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q4_0_q8_0_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         w_blocks
             .chunks_exact(Q4_0_BLOCK_BYTES)
@@ -1670,6 +1685,10 @@ pub(crate) fn dot_q4_0_q8_0_4row(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q4_0_q8_0_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         if crate::ime::vlen_bytes() >= 32 {
@@ -1700,7 +1719,7 @@ pub(crate) fn dot_q4_0_q8_0_4row(
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -1933,7 +1952,11 @@ pub(crate) fn dot_q8_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q8_0_q8_0_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         w_blocks
             .chunks_exact(Q8_0_BLOCK_BYTES)
@@ -2226,6 +2249,10 @@ pub(crate) fn dot_q8_0_q8_0_4row(
     r3: &[u8],
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q8_0_q8_0_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
         if crate::ime::vlen_bytes() >= 32 {
@@ -2256,7 +2283,7 @@ pub(crate) fn dot_q8_0_q8_0_4row(
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -2839,7 +2866,7 @@ pub(crate) fn unpack_q4_q5_k_scales_mins(scales: &[u8]) -> ([u8; 8], [u8; 8]) {
     (sc, m)
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q4_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     let d = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
@@ -2871,7 +2898,7 @@ fn dot_q4_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     (d * x_blk.d) * i32_to_f32(sumi) - (dmin * x_blk.d) * i32_to_f32(sum_mins)
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q5_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     let d = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
@@ -2908,7 +2935,7 @@ fn dot_q5_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     (d * x_blk.d) * i32_to_f32(sumi) - (dmin * x_blk.d) * i32_to_f32(sum_mins)
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q6_k_q8_k_block_scalar(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
     let d = f16_to_f32_finite(u16::from_le_bytes([w_blk[208], w_blk[209]]));
@@ -4707,11 +4734,11 @@ fn dot_tq2_0_q8_k_block_rvv(w_blk: &[u8], x_blk: &BlockQ8K) -> f32 {
 #[cfg(any(not(target_arch = "riscv64"), miri))]
 #[inline]
 fn dot_q4_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
-    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
-        dot_q4_k_q8_k_row_rvv(w_blocks, x_blocks)
+        crate::aarch64_m5::dot_q4_k_q8_k_row_aarch64(w_blocks, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(any(not(target_arch = "aarch64"), miri))]
     {
         w_blocks
             .chunks_exact(Q4_K_M_BLOCK_BYTES)
@@ -4730,11 +4757,11 @@ fn dot_q4_k_q8_k_4row(
     r3: &[u8],
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
-    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
     {
-        dot_q4_k_q8_k_4row_rvv(r0, r1, r2, r3, x_blocks)
+        crate::aarch64_m5::dot_q4_k_q8_k_4row_aarch64(r0, r1, r2, r3, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(any(not(target_arch = "aarch64"), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -4754,7 +4781,11 @@ pub(crate) fn dot_q5_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K])
     {
         dot_q5_k_q8_k_row(w_blocks, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q5_k_q8_k_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         w_blocks
             .chunks_exact(Q5_K_BLOCK_BYTES)
@@ -4776,7 +4807,11 @@ pub(crate) fn dot_q5_k_q8_k_4row_dispatch(
     {
         dot_q5_k_q8_k_4row(r0, r1, r2, r3, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q5_k_q8_k_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -4796,7 +4831,11 @@ pub(crate) fn dot_q6_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K])
     {
         dot_q6_k_q8_k_row(w_blocks, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q6_k_q8_k_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         w_blocks
             .chunks_exact(Q6_K_BLOCK_BYTES)
@@ -4818,7 +4857,11 @@ pub(crate) fn dot_q6_k_q8_k_4row_dispatch(
     {
         dot_q6_k_q8_k_4row(r0, r1, r2, r3, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q6_k_q8_k_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {

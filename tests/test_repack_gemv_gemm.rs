@@ -760,8 +760,12 @@ fn test_standalone_vec_dot_q4_0_f16_bf16_parity() {
         }
 
         assert_eq!(out_gguf, out_rm);
-        if cfg!(all(target_arch = "riscv64", not(miri))) && quant == QuantType::Q4_0 {
-            // Native `riscv64` `vec_dot_q4_0` quantizes `input` on the fly to `BlockQ8_0`.
+        if cfg!(all(
+            any(target_arch = "riscv64", target_arch = "aarch64"),
+            not(miri)
+        )) && quant == QuantType::Q4_0
+        {
+            // Native `riscv64` / `aarch64` `vec_dot_q4_0` quantizes `input` on the fly to `BlockQ8_0`.
             let mut scalar_gguf = vec![0.0_f32; rows];
             jero_kernels_rvv::vec_dot_q4_0_scalar(&mut scalar_gguf, &view_gguf, &input).unwrap();
             let mut x_q8 = [jero_kernels_rvv::BlockQ8_0::ZERO; 3];
@@ -874,14 +878,38 @@ fn test_repacked_gemv_and_batched_gemm_parity_all_m_and_quants() {
             gemm_repacked_rows(&mut top_slice, &repacked, &act, 0..mid).unwrap();
             gemm_repacked_rows(&mut bot_slice, &repacked, &act, mid..rows).unwrap();
             for tok in 0..m {
-                assert_eq!(
-                    &top_slice[tok * mid..(tok + 1) * mid],
-                    &actual[tok * rows..tok * rows + mid]
-                );
-                assert_eq!(
-                    &bot_slice[tok * (rows - mid)..(tok + 1) * (rows - mid)],
-                    &actual[tok * rows + mid..(tok + 1) * rows]
-                );
+                if cfg!(all(target_os = "macos", target_arch = "aarch64", not(miri)))
+                    && matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16)
+                    && m >= 2
+                {
+                    for (got, expected) in top_slice[tok * mid..(tok + 1) * mid]
+                        .iter()
+                        .zip(&actual[tok * rows..tok * rows + mid])
+                    {
+                        assert!(
+                            (got - expected).abs() < 1e-4,
+                            "top F32 Accelerate slice mismatch: {got} vs {expected}"
+                        );
+                    }
+                    for (got, expected) in bot_slice[tok * (rows - mid)..(tok + 1) * (rows - mid)]
+                        .iter()
+                        .zip(&actual[tok * rows + mid..(tok + 1) * rows])
+                    {
+                        assert!(
+                            (got - expected).abs() < 1e-4,
+                            "bot F32 Accelerate slice mismatch: {got} vs {expected}"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        &top_slice[tok * mid..(tok + 1) * mid],
+                        &actual[tok * rows..tok * rows + mid]
+                    );
+                    assert_eq!(
+                        &bot_slice[tok * (rows - mid)..(tok + 1) * (rows - mid)],
+                        &actual[tok * rows + mid..(tok + 1) * rows]
+                    );
+                }
             }
         }
     }

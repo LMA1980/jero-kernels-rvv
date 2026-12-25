@@ -1111,6 +1111,245 @@ pub fn vec_dot_q6_k_rvv(
     vec_dot_q6_k_4row_rvv(output, weights, input)
 }
 
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[allow(clippy::too_many_arguments)]
+fn vec_dot_q8_0_chunked_aarch64<F4, F1>(
+    output: &mut [f32],
+    raw_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    block_bytes: usize,
+    kernel_4x: F4,
+    kernel_1x: F1,
+) where
+    F4: Fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8_0]) -> [f32; 4] + Sync,
+    F1: Fn(&[u8], &[BlockQ8_0]) -> f32 + Sync,
+{
+    const MAX_CHUNK_BLKS: usize = 64;
+    let total_blks = cols / Q8_0_BLOCK_ELEMENTS;
+    let stride = total_blks * block_bytes;
+    let mut x_buf = [BlockQ8_0::ZERO; MAX_CHUNK_BLKS];
+    let mut blk_start = 0_usize;
+    while blk_start < total_blks {
+        let count = (total_blks - blk_start).min(MAX_CHUNK_BLKS);
+        let in_start = blk_start * Q8_0_BLOCK_ELEMENTS;
+        let in_end = in_start + count * Q8_0_BLOCK_ELEMENTS;
+        let x_slice = &mut x_buf[..count];
+        for (src, dst) in input[in_start..in_end]
+            .chunks_exact(Q8_0_BLOCK_ELEMENTS)
+            .zip(x_slice.iter_mut())
+        {
+            crate::aarch64_m5::quantize_block_q8_0_neon(src, dst);
+        }
+        let b_off = blk_start * block_bytes;
+        let b_len = count * block_bytes;
+        let is_first = blk_start == 0;
+        let x_ro = &*x_slice;
+        run_parallel_4row_raw(output, raw_bytes, rows, stride, &|out_chunk, raw| {
+            let mut r = 0_usize;
+            let rows4 = (out_chunk.len() / 4) * 4;
+            while r < rows4 {
+                let vals = kernel_4x(
+                    &raw[r * stride + b_off..r * stride + b_off + b_len],
+                    &raw[(r + 1) * stride + b_off..(r + 1) * stride + b_off + b_len],
+                    &raw[(r + 2) * stride + b_off..(r + 2) * stride + b_off + b_len],
+                    &raw[(r + 3) * stride + b_off..(r + 3) * stride + b_off + b_len],
+                    x_ro,
+                );
+                if is_first {
+                    out_chunk[r..r + 4].copy_from_slice(&vals);
+                } else {
+                    for j in 0..4 {
+                        out_chunk[r + j] += vals[j];
+                    }
+                }
+                r += 4;
+            }
+            while r < out_chunk.len() {
+                let val = kernel_1x(&raw[r * stride + b_off..r * stride + b_off + b_len], x_ro);
+                if is_first {
+                    out_chunk[r] = val;
+                } else {
+                    out_chunk[r] += val;
+                }
+                r += 1;
+            }
+        });
+        blk_start += count;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+#[allow(clippy::too_many_arguments)]
+fn vec_dot_q8_k_chunked_aarch64<F4, F1>(
+    output: &mut [f32],
+    raw_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+    input: &[f32],
+    block_bytes: usize,
+    kernel_4x: F4,
+    kernel_1x: F1,
+) where
+    F4: Fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8K]) -> [f32; 4] + Sync,
+    F1: Fn(&[u8], &[BlockQ8K]) -> f32 + Sync,
+{
+    const MAX_CHUNK_BLKS: usize = 8;
+    let total_blks = cols / Q8_K_BLOCK_ELEMENTS;
+    let stride = total_blks * block_bytes;
+    let mut x_buf = [BlockQ8K::ZERO; MAX_CHUNK_BLKS];
+    let mut blk_start = 0_usize;
+    while blk_start < total_blks {
+        let count = (total_blks - blk_start).min(MAX_CHUNK_BLKS);
+        let in_start = blk_start * Q8_K_BLOCK_ELEMENTS;
+        let in_end = in_start + count * Q8_K_BLOCK_ELEMENTS;
+        let x_slice = &mut x_buf[..count];
+        for (src, dst) in input[in_start..in_end]
+            .chunks_exact(Q8_K_BLOCK_ELEMENTS)
+            .zip(x_slice.iter_mut())
+        {
+            crate::aarch64_m5::quantize_block_q8_k_neon(src, dst);
+        }
+        let b_off = blk_start * block_bytes;
+        let b_len = count * block_bytes;
+        let is_first = blk_start == 0;
+        let x_ro = &*x_slice;
+        run_parallel_4row_raw(output, raw_bytes, rows, stride, &|out_chunk, raw| {
+            let mut r = 0_usize;
+            let rows4 = (out_chunk.len() / 4) * 4;
+            while r < rows4 {
+                let vals = kernel_4x(
+                    &raw[r * stride + b_off..r * stride + b_off + b_len],
+                    &raw[(r + 1) * stride + b_off..(r + 1) * stride + b_off + b_len],
+                    &raw[(r + 2) * stride + b_off..(r + 2) * stride + b_off + b_len],
+                    &raw[(r + 3) * stride + b_off..(r + 3) * stride + b_off + b_len],
+                    x_ro,
+                );
+                if is_first {
+                    out_chunk[r..r + 4].copy_from_slice(&vals);
+                } else {
+                    for j in 0..4 {
+                        out_chunk[r + j] += vals[j];
+                    }
+                }
+                r += 4;
+            }
+            while r < out_chunk.len() {
+                let val = kernel_1x(&raw[r * stride + b_off..r * stride + b_off + b_len], x_ro);
+                if is_first {
+                    out_chunk[r] = val;
+                } else {
+                    out_chunk[r] += val;
+                }
+                r += 1;
+            }
+        });
+        blk_start += count;
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q8_0_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) = validate_q8_0_dimensions(output.len(), weights, input.len())?;
+    vec_dot_q8_0_chunked_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q8_0_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q8_0_q8_0_4row_aarch64,
+        crate::aarch64_m5::dot_q8_0_q8_0_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q4_0_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) =
+        validate_quant_matvec_dimensions(QuantType::Q4_0, output.len(), weights, input.len())?;
+    vec_dot_q8_0_chunked_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q4_0_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q4_0_q8_0_4row_aarch64,
+        crate::aarch64_m5::dot_q4_0_q8_0_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q4_k_m_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) = crate::validate_q4_k_m_dimensions(output.len(), weights, input.len())?;
+    vec_dot_q8_k_chunked_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        crate::Q4_K_M_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q4_k_q8_k_4row_aarch64,
+        crate::aarch64_m5::dot_q4_k_q8_k_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q5_k_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) = validate_q5_k_dimensions(output.len(), weights, input.len())?;
+    vec_dot_q8_k_chunked_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q5_K_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q5_k_q8_k_4row_aarch64,
+        crate::aarch64_m5::dot_q5_k_q8_k_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q6_k_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) = validate_q6_k_dimensions(output.len(), weights, input.len())?;
+    vec_dot_q8_k_chunked_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q6_K_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q6_k_q8_k_4row_aarch64,
+        crate::aarch64_m5::dot_q6_k_q8_k_row_aarch64,
+    );
+    Ok(())
+}
+
 /// Computes matrix-vector multiplication with `Q8_0` quantized weights.
 ///
 /// # Errors
@@ -1125,7 +1364,11 @@ pub fn vec_dot_q8_0(
     {
         vec_dot_q8_0_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        vec_dot_q8_0_aarch64(output, weights, input)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_q8_0_scalar(output, weights, input)
     }
@@ -1145,7 +1388,11 @@ pub fn vec_dot_q6_k(
     {
         vec_dot_q6_k_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        vec_dot_q6_k_aarch64(output, weights, input)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_q6_k_scalar(output, weights, input)
     }
@@ -1294,7 +1541,11 @@ pub fn vec_dot_q5_k(
     {
         vec_dot_q5_k_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        vec_dot_q5_k_aarch64(output, weights, input)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_q5_k_scalar(output, weights, input)
     }
@@ -1514,7 +1765,11 @@ pub fn vec_dot_q4_0(
     {
         vec_dot_q4_0_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        vec_dot_q4_0_aarch64(output, weights, input)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_q4_0_scalar(output, weights, input)
     }
@@ -1732,7 +1987,11 @@ pub(crate) fn dot_f32_4row_dispatch(
     {
         dot_f32_4row_rvv(r0, r1, r2, r3, x)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_f32_4row_neon(r0, r1, r2, r3, x)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let len = x
             .len()
@@ -2362,7 +2621,21 @@ pub fn vec_dot_f16(
     {
         vec_dot_f16_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let (rows, cols) =
+            validate_half_dimensions(QuantType::F16, output.len(), weights, input.len())?;
+        let raw_bytes = weights.as_bytes();
+        let stride_bytes = cols * 2;
+        run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
+            for (r, slot) in out_chunk.iter_mut().enumerate() {
+                let off = r * stride_bytes;
+                *slot = crate::aarch64_m5::dot_f16_row_neon(&raw[off..off + stride_bytes], input);
+            }
+        });
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_f16_scalar(output, weights, input)
     }
@@ -2468,7 +2741,21 @@ pub fn vec_dot_bf16(
     {
         vec_dot_bf16_rvv(output, weights, input)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let (rows, cols) =
+            validate_half_dimensions(QuantType::BF16, output.len(), weights, input.len())?;
+        let raw_bytes = weights.as_bytes();
+        let stride_bytes = cols * 2;
+        run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
+            for (r, slot) in out_chunk.iter_mut().enumerate() {
+                let off = r * stride_bytes;
+                *slot = crate::aarch64_m5::dot_bf16_row_neon(&raw[off..off + stride_bytes], input);
+            }
+        });
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         vec_dot_bf16_scalar(output, weights, input)
     }
@@ -2627,7 +2914,11 @@ pub(crate) fn dot_f32_dispatch(a: &[f32], b: &[f32]) -> f32 {
     {
         dot_product_f32_rvv(a, b)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_product_f32_neon(a, b)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_product_f32_scalar(a, b)
     }
@@ -3659,6 +3950,11 @@ pub fn matmul_f32_rows_parallel(
                 output.len()
             ),
         });
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if crate::aarch64_m5::sgemm_nt_accelerate(m, n, k, inputs, weights, output) {
+        return Ok(());
     }
 
     dispatch_gemm_n_chunks(output, m, n, 128, |n_start, chunk_n, dst| {
