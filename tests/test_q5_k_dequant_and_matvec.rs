@@ -527,9 +527,12 @@ fn test_matvec_q5_k_multi_block_rows_and_cols() {
         );
     }
 
-    if cfg!(all(target_arch = "riscv64", not(miri))) {
-        // Native `riscv64` `matvec_q5_k` quantizes `input` on the fly to `BlockQ8K` before
-        // executing 4-row integer `Q5_K x Q8_K` RVV dot products.
+    if cfg!(all(
+        any(target_arch = "riscv64", target_arch = "aarch64"),
+        not(miri)
+    )) {
+        // Native `riscv64` / `aarch64` `matvec_q5_k` quantizes `input` on the fly to `BlockQ8K`
+        // before executing 4-row integer `Q5_K x Q8_K` vector dot products.
         let mut x_q8k = [jero_kernels_rvv::BlockQ8K::ZERO; 2];
         jero_kernels_rvv::quantize_row_q8_k(&input, &mut x_q8k).unwrap();
         for (r, &actual_val) in output.iter().enumerate() {

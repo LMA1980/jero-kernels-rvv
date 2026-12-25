@@ -7,6 +7,7 @@
 
 use jero_core::{K3Error, QuantType, TensorView};
 
+pub mod aarch64_m5;
 pub mod attention;
 pub mod audio;
 pub mod cad_dfm;
@@ -31,6 +32,7 @@ pub mod vision;
 
 pub use embed as embedding;
 
+pub use aarch64_m5::{Aarch64IsaCapabilities, parse_simulated_m5_caps, probe_aarch64_capabilities};
 pub use attention::{
     AttentionMaskConfig, bidirectional_attention_f32, compute_deberta_rel_pos_bucket,
     deberta_attention_scale, deberta_disentangled_attention_f32, gated_deltanet_step_f32,
@@ -479,7 +481,11 @@ impl VectorKernel for BaselineKernel {
         {
             dot_product_f32_rvv(a, b)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            aarch64_m5::dot_product_f32_neon(a, b)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             dot_product_f32_scalar(a, b)
         }
@@ -496,7 +502,11 @@ impl VectorKernel for BaselineKernel {
         {
             rmsnorm_rvv(output, input, weight, eps)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            aarch64_m5::rmsnorm_neon(output, input, weight, eps)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             rmsnorm_scalar(output, input, weight, eps)
         }
@@ -512,7 +522,11 @@ impl VectorKernel for BaselineKernel {
         {
             vec_dot_q4_k_m_rvv(output, weights, input)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            quant::vec_dot_q4_k_m_aarch64(output, weights, input)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             vec_dot_q4_k_m_scalar(output, weights, input)
         }
@@ -528,7 +542,11 @@ impl VectorKernel for BaselineKernel {
         {
             vec_dot_q8_0_rvv(output, weights, input)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            quant::vec_dot_q8_0_aarch64(output, weights, input)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             vec_dot_q8_0_scalar(output, weights, input)
         }
@@ -544,7 +562,11 @@ impl VectorKernel for BaselineKernel {
         {
             vec_dot_q6_k_rvv(output, weights, input)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            quant::vec_dot_q6_k_aarch64(output, weights, input)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             vec_dot_q6_k_scalar(output, weights, input)
         }
@@ -560,7 +582,11 @@ impl VectorKernel for BaselineKernel {
         {
             vec_dot_q5_k_rvv(output, weights, input)
         }
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            quant::vec_dot_q5_k_aarch64(output, weights, input)
+        }
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         {
             vec_dot_q5_k_scalar(output, weights, input)
         }
@@ -776,7 +802,11 @@ pub fn argmax_f32(logits: &[f32]) -> Option<usize> {
     {
         argmax_f32_rvv(logits)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        aarch64_m5::argmax_f32_neon(logits)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         argmax_f32_scalar(logits)
     }
@@ -1174,7 +1204,9 @@ pub fn subln_quantize_absmax_i8(
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     let sum_sq = dot_product_f32_rvv(input, input);
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    let sum_sq = aarch64_m5::dot_product_f32_neon(input, input);
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     let sum_sq = dot_product_f32_scalar(input, input);
 
     #[expect(clippy::cast_precision_loss, reason = "length fits comfortably in f32")]
@@ -1240,7 +1272,11 @@ pub fn relu_squared_gate_f32(out: &mut [f32], gate: &[f32], up: &[f32]) -> Resul
     {
         relu_squared_gate_rvv(out, gate, up);
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        aarch64_m5::relu_squared_gate_neon(out, gate, up);
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         relu_squared_gate_scalar(out, gate, up);
     }

@@ -67,7 +67,13 @@ pub fn swiglu_f32(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<(), K3Err
         unsafe { swiglu_f32_rvv(gate, up, out) };
         Ok(())
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let _ = validate_gated_activation_args("swiglu", out, gate, up)?;
+        crate::aarch64_m5::swiglu_f32_neon(out, gate, up);
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         swiglu_f32_scalar(out, gate, up)
     }

@@ -25,9 +25,9 @@ use jero_core::{
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 use crate::dot_product_f32_rvv;
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 use crate::dot_product_f32_scalar;
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 use crate::ime::tile_dot_scalar_rows;
 use crate::ime::{
     TILE_BYTES, TILE_C, TILE_K, TILE_M, TILE_N, TQ1_0_BLOCK_BYTES, TQ1_0_BLOCK_ELEMENTS,
@@ -172,7 +172,7 @@ impl Aligned128 {
 }
 
 #[inline]
-fn quantize_block32_scalar(src: &[f32; 32], dst_q8: &mut [i8; 32]) -> (f32, f32) {
+pub(crate) fn quantize_block32_scalar(src: &[f32; 32], dst_q8: &mut [i8; 32]) -> (f32, f32) {
     let mut clean = [0.0_f32; 32];
     let mut absmax = 0.0_f32;
     let mut sum = 0.0_f32;
@@ -449,7 +449,28 @@ pub fn quantize_row_f32_to_q8_32(
     {
         quantize_row_f32_to_q8_32_rvv(input, out_quants, out_scales, out_sums)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let blocks = validate_q8_row_buffers(
+            input.len(),
+            out_quants.len(),
+            out_scales.len(),
+            out_sums.len(),
+        )?;
+        let mut dst_blk = [0_i8; ACT_Q8_GROUP_ELEMENTS];
+        for b in 0..blocks {
+            let start = b * ACT_Q8_GROUP_ELEMENTS;
+            let end = (start + ACT_Q8_GROUP_ELEMENTS).min(input.len());
+            let mut buf = [0.0_f32; ACT_Q8_GROUP_ELEMENTS];
+            buf[..end - start].copy_from_slice(&input[start..end]);
+            let (scale, sum) = crate::aarch64_m5::quantize_block32_neon(&buf, &mut dst_blk);
+            out_quants[start..start + ACT_Q8_GROUP_ELEMENTS].copy_from_slice(&dst_blk);
+            out_scales[b] = scale;
+            out_sums[b] = sum;
+        }
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         quantize_row_f32_to_q8_32_scalar(input, out_quants, out_scales, out_sums)
     }
@@ -784,7 +805,9 @@ fn populate_single_row_slices(
 
         #[cfg(all(target_arch = "riscv64", not(miri)))]
         let (sc, sum32) = quantize_block32_rvv(&block_f32, &mut block_q8);
-        #[cfg(any(not(target_arch = "riscv64"), miri))]
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        let (sc, sum32) = crate::aarch64_m5::quantize_block32_neon(&block_f32, &mut block_q8);
+        #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
         let (sc, sum32) = quantize_block32_scalar(&block_f32, &mut block_q8);
 
         let meta_idx = b32 * TILE_M;
@@ -2707,7 +2730,11 @@ fn dot_f32_dispatch(a: &[f32], b: &[f32]) -> f32 {
     {
         dot_product_f32_rvv(a, b)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_product_f32_neon(a, b)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_product_f32_scalar(a, b)
     }
@@ -2815,6 +2842,22 @@ fn execute_gemm_repacked_rows(
             blocks_per_row,
             data,
         } => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            if vlen_sim_bits.is_none() && m >= 2 && sub_n >= 8 && weights.cols >= 16 {
+                let k = weights.cols;
+                let mut a_contig = Vec::with_capacity(m * k);
+                for r_m in 0..m {
+                    a_contig.extend_from_slice(&act.f32_row(r_m)[..k]);
+                }
+                let mut b_contig = Vec::with_capacity(sub_n * k);
+                for r_n in row_range.clone() {
+                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                    b_contig.extend_from_slice(&Aligned128::slice_as_f32(w_blocks)[..k]);
+                }
+                if crate::aarch64_m5::sgemm_nt_accelerate(m, sub_n, k, &a_contig, &b_contig, out) {
+                    return Ok(());
+                }
+            }
             for r_m in 0..m {
                 let x_row = act.f32_row(r_m);
                 let out_row = &mut out[r_m * sub_n..(r_m + 1) * sub_n];
@@ -3035,6 +3078,15 @@ fn execute_gemm_repacked_rows(
                                 let a_sub =
                                     &a_row_tiles[ch_start * TILE_BYTES..ch_end * TILE_BYTES];
                                 let b_sub = Aligned128::slice_as_i8(&b_row_tiles[ch_start..ch_end]);
+                                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                                crate::aarch64_m5::tile_dot_i8mm_8x8x16(
+                                    a_sub,
+                                    b_sub,
+                                    *chunks_per_scale,
+                                    active_m,
+                                    &mut c_i32,
+                                );
+                                #[cfg(any(not(target_arch = "aarch64"), miri))]
                                 tile_dot_scalar_rows(
                                     a_sub,
                                     b_sub,
@@ -5398,6 +5450,11 @@ fn execute_nibble_gemm_rows(
                         );
                         let a_sub = Aligned128::slice_as_i8(&a_row_tiles[b * 2..b * 2 + 2]);
                         let b_sub = Aligned128::slice_as_i8(&scratch_chunks);
+                        #[cfg(all(target_arch = "aarch64", not(miri)))]
+                        crate::aarch64_m5::tile_dot_i8mm_8x8x16(
+                            a_sub, b_sub, 2, active_m, &mut c_i32,
+                        );
+                        #[cfg(any(not(target_arch = "aarch64"), miri))]
                         tile_dot_scalar_rows(a_sub, b_sub, 2, active_m, &mut c_i32);
                         accumulate_scaled_tile_scalar(
                             &mut acc_f32,

@@ -18,7 +18,11 @@ pub fn l2_norm_f32(x: &[f32], out: &mut [f32], eps: f32) -> Result<(), K3Error> 
     {
         l2_norm_f32_rvv(x, out, eps)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::l2_norm_f32_neon(x, out, eps)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         l2_norm_f32_scalar(x, out, eps)
     }
@@ -33,7 +37,24 @@ pub fn l2_norm_f32_in_place(values: &mut [f32], eps: f32) {
     {
         l2_norm_f32_in_place_rvv(values, eps);
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        if values.is_empty() {
+            return;
+        }
+        let eps = eps.max(1e-6);
+        let sum_sq = crate::aarch64_m5::dot_product_f32_neon(values, values);
+        let denom = (sum_sq + eps).sqrt();
+        let scale = if denom > 0.0_f32 && denom.is_finite() {
+            1.0_f32 / denom
+        } else {
+            0.0_f32
+        };
+        for val in values.iter_mut() {
+            *val *= scale;
+        }
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         l2_norm_f32_in_place_scalar(values, eps);
     }
@@ -265,7 +286,11 @@ pub fn rmsnorm_unit_offset(
     {
         rmsnorm_unit_offset_rvv(output, input, weight, eps)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::rmsnorm_unit_offset_neon(output, input, weight, eps)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         rmsnorm_unit_offset_scalar(output, input, weight, eps)
     }
