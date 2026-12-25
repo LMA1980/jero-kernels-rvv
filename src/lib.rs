@@ -16,6 +16,7 @@ pub mod geometry3d;
 pub mod ime;
 pub mod iq_tables;
 pub mod machine;
+pub mod microscaling;
 pub mod norm;
 pub mod qoe;
 pub mod quant;
@@ -101,6 +102,18 @@ pub use machine::{
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use machine::{layernorm_f32_rvv, tokenize_continuous_features_f32_rvv};
+pub use microscaling::{
+    IME_TILE_FILE_ALIGN, IME_TILE_FILE_HEADER_BYTES, IME_TILE_FILE_MAGIC, IME_TILE_FILE_VERSION,
+    IME_TILE_FLAG_HAS_SCALES, ImeTileFileHeader, ImeTileFileView, MXFP8_BLOCK_BYTES,
+    MXFP8_BLOCK_ELEMENTS, NVFP4_BLOCK_BYTES, NVFP4_BLOCK_ELEMENTS, dequantize_mxfp8_row_bytes,
+    dequantize_nvfp4_row_bytes, dot_mxfp8_row_f32, dot_mxfp8_row_f32_scalar, dot_nvfp4_row_f32,
+    dot_nvfp4_row_f32_scalar, gemm_mxfp8_f32, gemm_mxfp8_ime_i8, gemm_nvfp4_f32, gemm_nvfp4_ime_i8,
+    gemv_mxfp8_f32, gemv_nvfp4_f32, nvfp4_e2m1_to_i8_x2, unpack_mxfp8_block_f32,
+    unpack_mxfp8_block_i8, unpack_nvfp4_block_f32, unpack_nvfp4_block_i8, write_ime_tile_8x16_file,
+    write_ime_tile_8x16_stream, xielu_f32, xielu_f32_scalar,
+};
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+pub use microscaling::{dot_mxfp8_row_f32_rvv, dot_nvfp4_row_f32_rvv, xielu_f32_rvv};
 pub use norm::{
     adaln_zero_modulate_f32, adaln_zero_modulate_f32_scalar, groupnorm_silu_f32,
     groupnorm_silu_f32_scalar, l2_norm_f32, l2_norm_f32_in_place, l2_norm_f32_in_place_scalar,

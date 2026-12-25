@@ -1335,6 +1335,8 @@ impl BlockScaledTileLayout {
             | QuantType::BF16
             | QuantType::Q8_1
             | QuantType::MXFP4
+            | QuantType::NVFP4
+            | QuantType::MXFP8
             | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S
@@ -2111,6 +2113,8 @@ fn repack_block_scaled_range_into_i8(
                 | QuantType::BF16
                 | QuantType::Q8_1
                 | QuantType::MXFP4
+                | QuantType::NVFP4
+                | QuantType::MXFP8
                 | QuantType::IQ2_XXS
                 | QuantType::IQ2_XS
                 | QuantType::IQ2_S
@@ -2364,6 +2368,8 @@ impl RepackedWeight {
             | QuantType::I2_S => Ok(repack_block_scaled_i8(raw, quant, rows, cols, row_bytes)),
             QuantType::Q8_1
             | QuantType::MXFP4
+            | QuantType::NVFP4
+            | QuantType::MXFP8
             | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S

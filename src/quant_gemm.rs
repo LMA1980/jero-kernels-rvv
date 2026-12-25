@@ -212,9 +212,13 @@ const fn quant_uses_q8k(quant: QuantType) -> Option<bool> {
         | QuantType::Q8_0
         | QuantType::IQ4_NL
         | QuantType::I2_S => Some(false),
-        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_1 | QuantType::MXFP4 => {
-            None
-        }
+        QuantType::F32
+        | QuantType::F16
+        | QuantType::BF16
+        | QuantType::NVFP4
+        | QuantType::MXFP8
+        | QuantType::Q8_1
+        | QuantType::MXFP4 => None,
     }
 }
 
@@ -550,8 +554,17 @@ pub fn matmul_prequant_q8_parallel(
                 let q = prequant.prepare_q8k(inputs, 1, k)?;
                 gemv_iq4_xs_q8_k(output, weights, q)
             }
+            QuantType::NVFP4 => crate::microscaling::gemv_nvfp4_f32(output, weights, inputs, 1.0),
+            QuantType::MXFP8 => crate::microscaling::gemv_mxfp8_f32(output, weights, inputs),
             QuantType::Q8_1 | QuantType::MXFP4 => unreachable!("rejected above"),
         };
+    }
+
+    if matches!(quant, QuantType::NVFP4) {
+        return crate::microscaling::gemm_nvfp4_f32(output, weights, inputs, m, 1.0);
+    }
+    if matches!(quant, QuantType::MXFP8) {
+        return crate::microscaling::gemm_mxfp8_f32(output, weights, inputs, m);
     }
 
     let raw_bytes = weights.as_bytes();
@@ -1332,6 +1345,8 @@ pub(crate) fn unpack_super_block_to_ime_tiles(
                 QuantType::F32
                 | QuantType::F16
                 | QuantType::BF16
+                | QuantType::NVFP4
+                | QuantType::MXFP8
                 | QuantType::Q8_1
                 | QuantType::MXFP4 => unreachable!("non-integer quant handled earlier"),
             }
