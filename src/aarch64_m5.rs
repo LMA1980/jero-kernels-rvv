@@ -1,4 +1,4 @@
-//! Native `ARMv9.2-A` and Apple M5 / M5 Pro / M5 Max compute kernels (`aarch64`).
+//! Native `ARMv9.2-A` and Apple M5 / M5 Pro / M5 Max / M5 Ultra compute kernels (`aarch64`).
 //!
 //! Provides zero-external-dependency SIMD and matrix acceleration behind existing
 //! `jero-kernels-rvv` dispatch points:
@@ -66,7 +66,7 @@ pub struct Aarch64IsaCapabilities {
     pub sme_i8i32: bool,
     /// macOS `Accelerate.framework` `cblas_sgemm` availability (dispatches onto SME2 hardware).
     pub accelerate_blas: bool,
-    /// Runtime streaming vector length (`SVL`) in bytes (`64` on Apple M5/Pro/Max), or `0` if absent.
+    /// Runtime streaming vector length (`SVL`) in bytes (`64` on Apple M5/Pro/Max/Ultra), or `0` if absent.
     pub sme_svl_bytes: usize,
 }
 
@@ -97,7 +97,8 @@ impl Aarch64IsaCapabilities {
 #[must_use]
 pub fn parse_simulated_m5_caps(spec: &str) -> Option<Aarch64IsaCapabilities> {
     match spec.trim().to_ascii_lowercase().as_str() {
-        "m5" | "m5-pro" | "m5-max" => Some(Aarch64IsaCapabilities {
+        "m5" | "m5-pro" | "m5pro" | "m5_pro" | "m5-max" | "m5max" | "m5_max" | "m5-ultra"
+        | "m5ultra" | "m5_ultra" => Some(Aarch64IsaCapabilities {
             neon: true,
             dotprod: true,
             i8mm: true,
@@ -1991,6 +1992,17 @@ mod tests {
         let m5 = parse_simulated_m5_caps("m5").expect("m5 profile");
         assert!(m5.neon && m5.dotprod && m5.i8mm && m5.fp16 && m5.bf16 && m5.sme2);
         assert_eq!(m5.sme_svl_bytes, 64);
+
+        for alias in [
+            "m5-pro", "m5pro", "m5_pro", "m5-max", "m5max", "m5_max", "m5-ultra", "m5ultra",
+            "m5_ultra",
+        ] {
+            let caps = parse_simulated_m5_caps(alias).expect(alias);
+            assert!(
+                caps.sme2 && caps.sme_svl_bytes == 64,
+                "alias '{alias}' must enable SME2 with 64B SVL"
+            );
+        }
 
         let neon_only = parse_simulated_m5_caps("neon-only").expect("neon-only profile");
         assert!(neon_only.neon && !neon_only.dotprod && !neon_only.i8mm && !neon_only.sme2);
