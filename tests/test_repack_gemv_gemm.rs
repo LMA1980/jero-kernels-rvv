@@ -386,6 +386,8 @@ fn build_synthetic_quant_tensor(quant: QuantType, rows: usize, cols: usize, seed
         }
         QuantType::Q8_1
         | QuantType::MXFP4
+        | QuantType::NVFP4
+        | QuantType::MXFP8
         | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
         | QuantType::IQ2_S
@@ -609,6 +611,8 @@ fn oracle_dequantize_matrix(quant: QuantType, raw: &[u8], rows: usize, cols: usi
         | QuantType::TQ2_0
         | QuantType::Q8_1
         | QuantType::MXFP4
+        | QuantType::NVFP4
+        | QuantType::MXFP8
         | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
         | QuantType::IQ2_S
@@ -1104,5 +1108,18 @@ fn test_wave2_new_quants_repack_gemv_gemm_and_row_dequant() {
             dequantize_tensor_row(&view, 0, &mut out),
             Err(K3Error::CapabilityMismatch { .. })
         ));
+    }
+
+    // NVFP4 and MXFP8 stream without in-RAM RepackedWeight expansion while supporting row dequant.
+    for &(micro, cols) in &[(QuantType::NVFP4, 16_usize), (QuantType::MXFP8, 32_usize)] {
+        let raw = vec![0_u8; micro.block_bytes()];
+        let shape = [cols, 1];
+        let view = TensorView::from_bytes("micro_w", micro, &shape, 0, &raw).unwrap();
+        assert!(matches!(
+            RepackedWeight::repack(&view),
+            Err(K3Error::CapabilityMismatch { .. })
+        ));
+        let mut out = vec![0.0_f32; cols];
+        dequantize_tensor_row(&view, 0, &mut out).unwrap();
     }
 }

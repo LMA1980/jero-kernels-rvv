@@ -3625,6 +3625,16 @@ pub(crate) fn dequantize_packed_row_bytes(
             { crate::quant_iq::IQ_SUPER_BLOCK_ELEMENTS },
             { crate::quant_iq::IQ4_XS_BLOCK_BYTES },
         >(row_bytes, out, crate::quant_iq::dequantize_iq4_xs_block)?,
+        QuantType::NVFP4 => dequantize_packed_blocks::<
+            { crate::microscaling::NVFP4_BLOCK_ELEMENTS },
+            { crate::microscaling::NVFP4_BLOCK_BYTES },
+        >(row_bytes, out, |blk, dst| {
+            crate::microscaling::unpack_nvfp4_block_f32(blk, 1.0_f32, dst);
+        })?,
+        QuantType::MXFP8 => dequantize_packed_blocks::<
+            { crate::microscaling::MXFP8_BLOCK_ELEMENTS },
+            { crate::microscaling::MXFP8_BLOCK_BYTES },
+        >(row_bytes, out, crate::microscaling::unpack_mxfp8_block_f32)?,
         QuantType::Q8_1 | QuantType::MXFP4 => {
             let _ = n_cols;
             return Err(K3Error::unsupported_tensor_quant(
