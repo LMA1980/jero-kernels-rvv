@@ -60,6 +60,7 @@ const IME_CHUNKS_PER_SUPER: usize = IME_TILE_SUPER_ELEMS / TILE_K;
 /// Reusable activation quantization cache shared across sibling linear projections (`Q/K/V`,
 /// `gate/up`, `MoE` projections) for both `M = 1` decode and `M >= 2` batched prefill.
 #[derive(Debug, Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PreQuantizedInput {
     m: usize,
     k: usize,
@@ -67,10 +68,18 @@ pub struct PreQuantizedInput {
     has_q8_0: bool,
     #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
     has_act_ime: bool,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    has_q8_0_i8mm: bool,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    has_q8k_i8mm: bool,
     q8k: Vec<BlockQ8K>,
     q8_0: Vec<BlockQ8_0>,
     #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
     act_ime: QuantizedActQ8,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    q8_0_i8mm: crate::aarch64_m5::PackedI8mmAct,
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    q8k_i8mm: crate::aarch64_m5::PackedI8mmAct,
 }
 
 impl PreQuantizedInput {
@@ -89,6 +98,11 @@ impl PreQuantizedInput {
         #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
         {
             self.has_act_ime = false;
+        }
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            self.has_q8_0_i8mm = false;
+            self.has_q8k_i8mm = false;
         }
     }
 
@@ -164,6 +178,46 @@ impl PreQuantizedInput {
         self.has_act_ime = true;
         Ok(&self.act_ime)
     }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    pub(crate) fn prepare_q8_0_and_i8mm(
+        &mut self,
+        inputs: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<(&[BlockQ8_0], &crate::aarch64_m5::PackedI8mmAct), K3Error> {
+        if self.m != m || self.k != k {
+            self.begin_batch(m, k);
+        }
+        if !self.has_q8_0 {
+            let _ = self.prepare_q8_0(inputs, m, k)?;
+        }
+        if !self.has_q8_0_i8mm {
+            self.q8_0_i8mm.pack_q8_0(&self.q8_0, m, k / 32);
+            self.has_q8_0_i8mm = true;
+        }
+        Ok((&self.q8_0, &self.q8_0_i8mm))
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    pub(crate) fn prepare_q8k_and_i8mm(
+        &mut self,
+        inputs: &[f32],
+        m: usize,
+        k: usize,
+    ) -> Result<(&[BlockQ8K], &crate::aarch64_m5::PackedI8mmAct), K3Error> {
+        if self.m != m || self.k != k {
+            self.begin_batch(m, k);
+        }
+        if !self.has_q8k {
+            let _ = self.prepare_q8k(inputs, m, k)?;
+        }
+        if !self.has_q8k_i8mm {
+            self.q8k_i8mm.pack_q8k(&self.q8k, m, k / 256);
+            self.has_q8k_i8mm = true;
+        }
+        Ok((&self.q8k, &self.q8k_i8mm))
+    }
 }
 
 fn validate_batch_dims(
@@ -222,7 +276,7 @@ const fn quant_uses_q8k(quant: QuantType) -> Option<bool> {
     }
 }
 
-#[cfg(not(miri))]
+#[cfg(all(not(miri), not(target_arch = "aarch64")))]
 #[inline]
 fn adaptive_n_chunk(n: usize) -> usize {
     let threads = rayon::current_num_threads().max(1);
@@ -332,7 +386,7 @@ impl GemmDst<'_> {
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
 #[inline]
-fn dequant_row_aarch64_fast(
+pub(crate) fn dequant_row_aarch64_fast(
     tensor_name: &str,
     quant: QuantType,
     row_bytes: &[u8],
@@ -361,6 +415,10 @@ fn dequant_row_aarch64_fast(
             crate::aarch64_m5::dequantize_q4_0_row_neon(row_bytes, out);
             Ok(())
         }
+        QuantType::Q5_0 => {
+            crate::aarch64_m5::dequantize_q5_0_row_neon(row_bytes, out);
+            Ok(())
+        }
         QuantType::Q4_K_M => {
             crate::aarch64_m5::dequantize_q4_k_row_neon(row_bytes, out);
             Ok(())
@@ -385,6 +443,9 @@ fn dequant_row_aarch64_fast(
     }
 }
 
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+const AARCH64_MIN_PAR_BYTES: usize = 24_576;
+
 #[cfg_attr(
     miri,
     expect(unused_variables, reason = "rayon threshold not needed under miri")
@@ -398,10 +459,77 @@ fn dispatch_adaptive_n_chunks<F>(
 where
     F: Fn(usize, usize, &mut GemmDst<'_>) -> Result<(), K3Error> + Sync,
 {
+    dispatch_adaptive_n_chunks_with_bytes(output, m, n, 0, compute_n_tile)
+}
+
+#[cfg_attr(
+    miri,
+    expect(unused_variables, reason = "rayon threshold not needed under miri")
+)]
+fn dispatch_adaptive_n_chunks_with_bytes<F>(
+    output: &mut [f32],
+    m: usize,
+    n: usize,
+    row_bytes: usize,
+    compute_n_tile: F,
+) -> Result<(), K3Error>
+where
+    F: Fn(usize, usize, &mut GemmDst<'_>) -> Result<(), K3Error> + Sync,
+{
     #[cfg(not(miri))]
     if (n >= 128 || m.saturating_mul(n) >= 256) && rayon::current_num_threads() > 1 {
-        let chunk_sz = adaptive_n_chunk(n);
-        if n > chunk_sz || m * n >= 64 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_sz = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if row_bytes > 0 {
+                    let work_bytes = n.saturating_mul(row_bytes).saturating_mul(m.clamp(1, 8));
+                    if work_bytes < AARCH64_MIN_PAR_BYTES {
+                        let mut dst = GemmDst::Slice {
+                            buf: output,
+                            stride: n,
+                        };
+                        return compute_n_tile(0, n, &mut dst);
+                    }
+                    n.div_ceil(threads * 4).clamp(16, 128).next_multiple_of(8)
+                } else {
+                    n.div_ceil(threads * 4).clamp(16, 128).next_multiple_of(8)
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = (row_bytes, threads);
+                adaptive_n_chunk(n)
+            }
+        };
+        if n > chunk_sz || (row_bytes == 0 && m * n >= 64) {
+            let n_chunks = n.div_ceil(chunk_sz);
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let out_desc = DisjointColOut {
+                    ptr: SendMutF32Ptr(output.as_mut_ptr()),
+                    m,
+                    n,
+                };
+                if let Some(res) =
+                    crate::aarch64_m5::try_spin_parallel_tiles_try(threads, n_chunks, |c_idx| {
+                        let d = out_desc;
+                        let n_start = c_idx * chunk_sz;
+                        let chunk_n = (d.n - n_start).min(chunk_sz);
+                        assert!(n_start + chunk_n <= d.n);
+                        let mut dst = GemmDst::DisjointCol {
+                            base: d.ptr.0,
+                            n_start,
+                            n_len: chunk_n,
+                            stride: d.n,
+                            m: d.m,
+                        };
+                        compute_n_tile(n_start, chunk_n, &mut dst)
+                    })
+                {
+                    return res;
+                }
+            }
             if m == 1 {
                 output.par_chunks_mut(chunk_sz).enumerate().try_for_each(
                     |(c_idx, out_chunk)| {
@@ -415,7 +543,6 @@ where
                 )?;
                 return Ok(());
             }
-            let n_chunks = n.div_ceil(chunk_sz);
             let out_desc = DisjointColOut {
                 ptr: SendMutF32Ptr(output.as_mut_ptr()),
                 m,
@@ -501,85 +628,91 @@ pub fn matmul_prequant_q8_parallel(
             QuantType::F32 => {
                 let raw = weights.as_bytes();
                 let stride = k * 4;
-                dispatch_adaptive_n_chunks(output, 1, n, |n_start, chunk_n, dst| {
-                    #[cfg(all(target_arch = "aarch64", not(miri)))]
-                    {
-                        let mut row_idx = 0_usize;
-                        while row_idx + 4 <= chunk_n {
-                            let b0 = (n_start + row_idx) * stride;
-                            let dots = crate::aarch64_m5::dot_f32_bytes_4row_neon(
-                                &raw[b0..b0 + stride],
-                                &raw[b0 + stride..b0 + 2 * stride],
-                                &raw[b0 + 2 * stride..b0 + 3 * stride],
-                                &raw[b0 + 3 * stride..b0 + 4 * stride],
-                                inputs,
-                            );
-                            dst.copy_row_slice(0, row_idx, &dots);
-                            row_idx += 4;
-                        }
-                        while row_idx < chunk_n {
-                            let b = (n_start + row_idx) * stride;
-                            dst.set_scalar(
-                                0,
-                                row_idx,
-                                crate::aarch64_m5::dot_f32_bytes_row_neon(
-                                    &raw[b..b + stride],
+                dispatch_adaptive_n_chunks_with_bytes(
+                    output,
+                    1,
+                    n,
+                    stride,
+                    |n_start, chunk_n, dst| {
+                        #[cfg(all(target_arch = "aarch64", not(miri)))]
+                        {
+                            let mut row_idx = 0_usize;
+                            while row_idx + 4 <= chunk_n {
+                                let b0 = (n_start + row_idx) * stride;
+                                let dots = crate::aarch64_m5::dot_f32_bytes_4row_neon(
+                                    &raw[b0..b0 + stride],
+                                    &raw[b0 + stride..b0 + 2 * stride],
+                                    &raw[b0 + 2 * stride..b0 + 3 * stride],
+                                    &raw[b0 + 3 * stride..b0 + 4 * stride],
                                     inputs,
-                                ),
-                            );
-                            row_idx += 1;
-                        }
-                        Ok(())
-                    }
-                    #[cfg(any(not(target_arch = "aarch64"), miri))]
-                    {
-                        const K_TILE: usize = 256;
-                        let mut w_tile = [[0.0_f32; K_TILE]; 4];
-                        let mut row_idx = 0_usize;
-                        while row_idx < chunk_n {
-                            let r_rem = (chunk_n - row_idx).min(4);
-                            let mut acc = [0.0_f32; 4];
-                            let mut col = 0_usize;
-                            while col < k {
-                                let c_len = (k - col).min(K_TILE);
-                                let c_bytes = c_len * 4;
-                                let c_off = col * 4;
-                                for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
-                                    let row_off = (n_start + row_idx + j) * stride + c_off;
-                                    dequantize_packed_row_bytes(
-                                        weights.name(),
-                                        QuantType::F32,
-                                        &raw[row_off..row_off + c_bytes],
-                                        c_len,
-                                        1.0,
-                                        &mut w_slot[..c_len],
-                                    )?;
-                                }
-                                let x_slice = &inputs[col..col + c_len];
-                                if r_rem == 4 {
-                                    let dots = dot_f32_4row_dispatch(
-                                        &w_tile[0][..c_len],
-                                        &w_tile[1][..c_len],
-                                        &w_tile[2][..c_len],
-                                        &w_tile[3][..c_len],
-                                        x_slice,
-                                    );
-                                    for j in 0..4 {
-                                        acc[j] += dots[j];
-                                    }
-                                } else {
-                                    for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
-                                        acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
-                                    }
-                                }
-                                col += c_len;
+                                );
+                                dst.copy_row_slice(0, row_idx, &dots);
+                                row_idx += 4;
                             }
-                            dst.copy_row_slice(0, row_idx, &acc[..r_rem]);
-                            row_idx += r_rem;
+                            while row_idx < chunk_n {
+                                let b = (n_start + row_idx) * stride;
+                                dst.set_scalar(
+                                    0,
+                                    row_idx,
+                                    crate::aarch64_m5::dot_f32_bytes_row_neon(
+                                        &raw[b..b + stride],
+                                        inputs,
+                                    ),
+                                );
+                                row_idx += 1;
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                })
+                        #[cfg(any(not(target_arch = "aarch64"), miri))]
+                        {
+                            const K_TILE: usize = 256;
+                            let mut w_tile = [[0.0_f32; K_TILE]; 4];
+                            let mut row_idx = 0_usize;
+                            while row_idx < chunk_n {
+                                let r_rem = (chunk_n - row_idx).min(4);
+                                let mut acc = [0.0_f32; 4];
+                                let mut col = 0_usize;
+                                while col < k {
+                                    let c_len = (k - col).min(K_TILE);
+                                    let c_bytes = c_len * 4;
+                                    let c_off = col * 4;
+                                    for (j, w_slot) in w_tile.iter_mut().enumerate().take(r_rem) {
+                                        let row_off = (n_start + row_idx + j) * stride + c_off;
+                                        dequantize_packed_row_bytes(
+                                            weights.name(),
+                                            QuantType::F32,
+                                            &raw[row_off..row_off + c_bytes],
+                                            c_len,
+                                            1.0,
+                                            &mut w_slot[..c_len],
+                                        )?;
+                                    }
+                                    let x_slice = &inputs[col..col + c_len];
+                                    if r_rem == 4 {
+                                        let dots = dot_f32_4row_dispatch(
+                                            &w_tile[0][..c_len],
+                                            &w_tile[1][..c_len],
+                                            &w_tile[2][..c_len],
+                                            &w_tile[3][..c_len],
+                                            x_slice,
+                                        );
+                                        for j in 0..4 {
+                                            acc[j] += dots[j];
+                                        }
+                                    } else {
+                                        for (j, w_slot) in w_tile.iter().enumerate().take(r_rem) {
+                                            acc[j] += dot_f32_dispatch(&w_slot[..c_len], x_slice);
+                                        }
+                                    }
+                                    col += c_len;
+                                }
+                                dst.copy_row_slice(0, row_idx, &acc[..r_rem]);
+                                row_idx += r_rem;
+                            }
+                            Ok(())
+                        }
+                    },
+                )
             }
             QuantType::I2_S => {
                 let q = prequant.prepare_q8_0(inputs, 1, k)?;
@@ -699,8 +832,319 @@ pub fn matmul_prequant_q8_parallel(
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
     {
+        let has_i8mm = crate::aarch64_m5::probe_aarch64_capabilities().i8mm
+            && matches!(
+                quant,
+                QuantType::Q8_0
+                    | QuantType::Q4_0
+                    | QuantType::Q5_0
+                    | QuantType::Q4_K_M
+                    | QuantType::Q5_K
+                    | QuantType::Q6_K
+                    | QuantType::TQ2_0
+                    | QuantType::I2_S
+            );
+        if quant == QuantType::Q4_0
+            && m >= 8
+            && n >= 512
+            && k >= 512
+            && (k % 32 == 0)
+            && m.saturating_mul(n).saturating_mul(k) >= 64_000_000
+            && crate::aarch64_m5::try_metal_q4_0_gemm_nt(
+                m,
+                n,
+                k,
+                inputs,
+                raw_bytes,
+                row_stride_bytes,
+                output,
+            )
+        {
+            return Ok(());
+        }
+        let min_quant_mps_macs = 220_000_000;
+        let quant_mps_ok = m >= 16
+            && n >= 512
+            && k >= 256
+            && m.saturating_mul(n).saturating_mul(k) >= min_quant_mps_macs
+            && quant_uses_q8k(quant).is_some();
+        let dense_mps_ok = match quant {
+            QuantType::F16 | QuantType::BF16 => {
+                m >= 16
+                    && n >= 256
+                    && k >= 256
+                    && m.saturating_mul(n).saturating_mul(k) >= 180_000_000
+            }
+            QuantType::F32 => {
+                m >= 64
+                    && n >= 1024
+                    && k >= 1024
+                    && m.saturating_mul(n).saturating_mul(k) >= 1_000_000_000
+            }
+            _ => false,
+        };
+        if (quant_mps_ok || dense_mps_ok)
+            && crate::aarch64_m5::try_mps_gemm_quant_nt(
+                m,
+                n,
+                k,
+                inputs,
+                quant,
+                raw_bytes,
+                row_stride_bytes,
+                i2_s_scale,
+                weights.name(),
+                !has_i8mm,
+                output,
+            )
+        {
+            return Ok(());
+        }
+        if quant == QuantType::F32
+            && m >= 8
+            && (raw_bytes.as_ptr() as usize) % align_of::<f32>() == 0
+            && crate::is_f32_slice_finite_fast(inputs)
+        {
+            let elems = n.saturating_mul(k);
+            // SAFETY: Alignment to `f32` and `raw_bytes.len() >= elems * 4` validated above.
+            #[allow(clippy::cast_ptr_alignment)]
+            let w_f32 =
+                unsafe { core::slice::from_raw_parts(raw_bytes.as_ptr().cast::<f32>(), elems) };
+            if crate::is_f32_slice_finite_fast(w_f32)
+                && crate::aarch64_m5::sgemm_nt_accelerate_prevalidated(
+                    m, n, k, inputs, w_f32, output,
+                )
+            {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if m >= 4
+        && crate::aarch64_m5::probe_aarch64_capabilities().i8mm
+        && matches!(
+            quant,
+            QuantType::Q8_0
+                | QuantType::Q4_0
+                | QuantType::Q5_0
+                | QuantType::Q4_K_M
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::TQ2_0
+                | QuantType::I2_S
+        )
+    {
+        let uses_q8k = matches!(
+            quant,
+            QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K | QuantType::TQ2_0
+        );
+        if uses_q8k {
+            let b_per_row = k / 256;
+            let (x_all, act_i8mm) = prequant.prepare_q8k_and_i8mm(inputs, m, k)?;
+            return dispatch_adaptive_n_chunks_with_bytes(
+                output,
+                m,
+                n,
+                row_stride_bytes,
+                |n_start, chunk_n, dst| {
+                    let write_tile =
+                        |r_off: usize, mt_start: usize, tiles: &[[f32; 64]], win_mts: usize| {
+                            for (w, tile) in tiles.iter().enumerate().take(win_mts) {
+                                let m_base = (mt_start + w) * 8;
+                                let active_m = (m - m_base).min(8);
+                                for i in 0..active_m {
+                                    dst.copy_row_slice(m_base + i, r_off, &tile[i * 8..i * 8 + 8]);
+                                }
+                            }
+                        };
+                    // SAFETY: `i8mm` verified above; `raw_bytes` covers `n * row_stride_bytes`;
+                    // `act_i8mm` matches `(m, b_per_row)`.
+                    let aligned = unsafe {
+                        match quant {
+                            QuantType::Q4_K_M => crate::aarch64_m5::gemm_q4_k_i8mm_8row_chunk(
+                                raw_bytes,
+                                row_stride_bytes,
+                                n_start,
+                                chunk_n,
+                                b_per_row,
+                                act_i8mm,
+                                write_tile,
+                            ),
+                            QuantType::Q5_K => crate::aarch64_m5::gemm_q5_k_i8mm_8row_chunk(
+                                raw_bytes,
+                                row_stride_bytes,
+                                n_start,
+                                chunk_n,
+                                b_per_row,
+                                act_i8mm,
+                                write_tile,
+                            ),
+                            QuantType::Q6_K => crate::aarch64_m5::gemm_q6_k_i8mm_8row_chunk(
+                                raw_bytes,
+                                row_stride_bytes,
+                                n_start,
+                                chunk_n,
+                                b_per_row,
+                                act_i8mm,
+                                write_tile,
+                            ),
+                            QuantType::TQ2_0 => crate::aarch64_m5::gemm_tq2_0_i8mm_8row_chunk(
+                                raw_bytes,
+                                row_stride_bytes,
+                                n_start,
+                                chunk_n,
+                                b_per_row,
+                                act_i8mm,
+                                write_tile,
+                            ),
+                            _ => unreachable!(),
+                        }
+                    };
+                    if aligned < chunk_n {
+                        let tail_n = chunk_n - aligned;
+                        let tail_start = n_start + aligned;
+                        let mut tail_dst = match dst {
+                            GemmDst::Slice { buf, stride } => GemmDst::Slice {
+                                buf: &mut buf[aligned..],
+                                stride: *stride,
+                            },
+                            GemmDst::DisjointCol {
+                                base,
+                                n_start: dn,
+                                n_len,
+                                stride,
+                                m: dm,
+                            } => GemmDst::DisjointCol {
+                                base: *base,
+                                n_start: *dn + aligned,
+                                n_len: *n_len - aligned,
+                                stride: *stride,
+                                m: *dm,
+                            },
+                        };
+                        execute_q8k_gemm_chunk(
+                            quant,
+                            raw_bytes,
+                            row_stride_bytes,
+                            tail_start,
+                            tail_n,
+                            m,
+                            b_per_row,
+                            x_all,
+                            &mut tail_dst,
+                        );
+                    }
+                    Ok(())
+                },
+            );
+        }
+        let b_per_row = k / 32;
+        let (x_all, act_i8mm) = prequant.prepare_q8_0_and_i8mm(inputs, m, k)?;
+        return dispatch_adaptive_n_chunks_with_bytes(
+            output,
+            m,
+            n,
+            row_stride_bytes,
+            |n_start, chunk_n, dst| {
+                let write_tile =
+                    |r_off: usize, mt_start: usize, tiles: &[[f32; 64]], win_mts: usize| {
+                        for (w, tile) in tiles.iter().enumerate().take(win_mts) {
+                            let m_base = (mt_start + w) * 8;
+                            let active_m = (m - m_base).min(8);
+                            for i in 0..active_m {
+                                dst.copy_row_slice(m_base + i, r_off, &tile[i * 8..i * 8 + 8]);
+                            }
+                        }
+                    };
+                // SAFETY: `i8mm` verified above; `raw_bytes` covers `n * row_stride_bytes`;
+                // `act_i8mm` matches `(m, b_per_row)`.
+                let aligned = unsafe {
+                    match quant {
+                        QuantType::Q8_0 => crate::aarch64_m5::gemm_q8_0_i8mm_8row_chunk(
+                            raw_bytes,
+                            row_stride_bytes,
+                            n_start,
+                            chunk_n,
+                            b_per_row,
+                            act_i8mm,
+                            write_tile,
+                        ),
+                        QuantType::Q4_0 => crate::aarch64_m5::gemm_q4_0_i8mm_8row_chunk(
+                            raw_bytes,
+                            row_stride_bytes,
+                            n_start,
+                            chunk_n,
+                            b_per_row,
+                            act_i8mm,
+                            write_tile,
+                        ),
+                        QuantType::Q5_0 => crate::aarch64_m5::gemm_q5_0_i8mm_8row_chunk(
+                            raw_bytes,
+                            row_stride_bytes,
+                            n_start,
+                            chunk_n,
+                            b_per_row,
+                            act_i8mm,
+                            write_tile,
+                        ),
+                        QuantType::I2_S => crate::aarch64_m5::gemm_i2_s_i8mm_8row_chunk(
+                            raw_bytes,
+                            row_stride_bytes,
+                            i2_s_scale,
+                            n_start,
+                            chunk_n,
+                            b_per_row,
+                            act_i8mm,
+                            write_tile,
+                        ),
+                        _ => unreachable!(),
+                    }
+                };
+                if aligned < chunk_n {
+                    let tail_n = chunk_n - aligned;
+                    let tail_start = n_start + aligned;
+                    let mut tail_dst = match dst {
+                        GemmDst::Slice { buf, stride } => GemmDst::Slice {
+                            buf: &mut buf[aligned..],
+                            stride: *stride,
+                        },
+                        GemmDst::DisjointCol {
+                            base,
+                            n_start: dn,
+                            n_len,
+                            stride,
+                            m: dm,
+                        } => GemmDst::DisjointCol {
+                            base: *base,
+                            n_start: *dn + aligned,
+                            n_len: *n_len - aligned,
+                            stride: *stride,
+                            m: *dm,
+                        },
+                    };
+                    execute_q8_0_gemm_chunk(
+                        quant,
+                        raw_bytes,
+                        row_stride_bytes,
+                        i2_s_scale,
+                        tail_start,
+                        tail_n,
+                        m,
+                        b_per_row,
+                        x_all,
+                        &mut tail_dst,
+                    );
+                }
+                Ok(())
+            },
+        );
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    {
         let dense_ok = m >= 2 && matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16);
-        let quant_ok = m >= 4 && quant_uses_q8k(quant).is_some();
+        let quant_ok = m >= 16 && quant_uses_q8k(quant).is_some();
         if (dense_ok || quant_ok)
             && n >= 8
             && k >= 16
@@ -722,83 +1166,92 @@ pub fn matmul_prequant_q8_parallel(
                     return Ok(());
                 }
             }
-            dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
-                thread_local! {
-                    static TLS_DEQUANT_W: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
-                }
-                let max_panel = 256_usize.min(chunk_n);
-                let mut run_panel = |w_buf: &mut Vec<f32>| -> Result<(), K3Error> {
-                    w_buf.resize(max_panel * k, 0.0_f32);
-                    let mut sub_off = 0_usize;
-                    while sub_off < chunk_n {
-                        let rem = chunk_n - sub_off;
-                        let sub_n = if rem > max_panel && rem - max_panel < 8 {
-                            max_panel - 8
-                        } else {
-                            rem.min(max_panel)
-                        };
-                        for r in 0..sub_n {
-                            let rb = &raw_bytes[(n_start + sub_off + r) * row_stride_bytes
-                                ..(n_start + sub_off + r + 1) * row_stride_bytes];
-                            let w_row = &mut w_buf[r * k..(r + 1) * k];
-                            dequant_row_aarch64_fast(
-                                weights.name(),
-                                quant,
-                                rb,
-                                k,
-                                i2_s_scale,
-                                w_row,
-                            )?;
-                        }
-                        if sub_n < 8 {
-                            for tok in 0..m {
-                                let x_row = &inputs[tok * k..(tok + 1) * k];
-                                for r in 0..sub_n {
-                                    let val = dot_f32_dispatch(&w_buf[r * k..(r + 1) * k], x_row);
-                                    dst.set_scalar(tok, sub_off + r, val);
+            let par_blas = rayon::current_num_threads() > 1;
+            let _blas_guard = par_blas.then(crate::aarch64_m5::SingleThreadedBlasGuard::enter);
+            dispatch_adaptive_n_chunks_with_bytes(
+                output,
+                m,
+                n,
+                row_stride_bytes,
+                |n_start, chunk_n, dst| {
+                    thread_local! {
+                        static TLS_DEQUANT_W: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+                    }
+                    let max_panel = 256_usize.min(chunk_n);
+                    let mut run_panel = |w_buf: &mut Vec<f32>| -> Result<(), K3Error> {
+                        w_buf.resize(max_panel * k, 0.0_f32);
+                        let mut sub_off = 0_usize;
+                        while sub_off < chunk_n {
+                            let rem = chunk_n - sub_off;
+                            let sub_n = if rem > max_panel && rem - max_panel < 8 {
+                                max_panel - 8
+                            } else {
+                                rem.min(max_panel)
+                            };
+                            for r in 0..sub_n {
+                                let rb = &raw_bytes[(n_start + sub_off + r) * row_stride_bytes
+                                    ..(n_start + sub_off + r + 1) * row_stride_bytes];
+                                let w_row = &mut w_buf[r * k..(r + 1) * k];
+                                dequant_row_aarch64_fast(
+                                    weights.name(),
+                                    quant,
+                                    rb,
+                                    k,
+                                    i2_s_scale,
+                                    w_row,
+                                )?;
+                            }
+                            if sub_n < 8 {
+                                for tok in 0..m {
+                                    let x_row = &inputs[tok * k..(tok + 1) * k];
+                                    for r in 0..sub_n {
+                                        let val =
+                                            dot_f32_dispatch(&w_buf[r * k..(r + 1) * k], x_row);
+                                        dst.set_scalar(tok, sub_off + r, val);
+                                    }
+                                }
+                            } else {
+                                let (c_ptr, ldc) = dst.panel_ptr_and_stride(sub_off, m, sub_n);
+                                // SAFETY: `inputs` and `w_buf` are verified/clamped finite, lengths
+                                // cover `[m, k]` and `[sub_n, k]`, and `dst` guarantees disjoint panel.
+                                let ok = unsafe {
+                                    crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                                        m,
+                                        sub_n,
+                                        k,
+                                        inputs.as_ptr(),
+                                        k,
+                                        w_buf.as_ptr(),
+                                        k,
+                                        c_ptr,
+                                        ldc,
+                                    )
+                                };
+                                if !ok {
+                                    return Err(K3Error::CapabilityMismatch {
+                                        architecture: "aarch64".to_owned(),
+                                        reason: "cblas_sgemm rejected panel dimensions".to_owned(),
+                                    });
                                 }
                             }
-                        } else {
-                            let (c_ptr, ldc) = dst.panel_ptr_and_stride(sub_off, m, sub_n);
-                            // SAFETY: `inputs` and `w_buf` are verified/clamped finite, lengths
-                            // cover `[m, k]` and `[sub_n, k]`, and `dst` guarantees disjoint panel.
-                            let ok = unsafe {
-                                crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
-                                    m,
-                                    sub_n,
-                                    k,
-                                    inputs.as_ptr(),
-                                    k,
-                                    w_buf.as_ptr(),
-                                    k,
-                                    c_ptr,
-                                    ldc,
-                                )
-                            };
-                            if !ok {
-                                return Err(K3Error::CapabilityMismatch {
-                                    architecture: "aarch64".to_owned(),
-                                    reason: "cblas_sgemm rejected panel dimensions".to_owned(),
-                                });
-                            }
+                            sub_off += sub_n;
                         }
-                        sub_off += sub_n;
+                        Ok(())
+                    };
+                    if let Ok(res) = TLS_DEQUANT_W.try_with(|cell| {
+                        if let Ok(mut buf) = cell.try_borrow_mut() {
+                            Some(run_panel(&mut buf))
+                        } else {
+                            None
+                        }
+                    }) && let Some(inner) = res
+                    {
+                        return inner;
                     }
-                    Ok(())
-                };
-                if let Ok(res) = TLS_DEQUANT_W.try_with(|cell| {
-                    if let Ok(mut buf) = cell.try_borrow_mut() {
-                        Some(run_panel(&mut buf))
-                    } else {
-                        None
-                    }
-                }) && let Some(inner) = res
-                {
-                    return inner;
-                }
-                let mut local = Vec::new();
-                run_panel(&mut local)
-            })?;
+                    let mut local = Vec::new();
+                    run_panel(&mut local)
+                },
+            )?;
             return Ok(());
         }
     }
@@ -2057,21 +2510,45 @@ mod tests {
             }
             #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
             {
-                let mut w_f32 = vec![0.0_f32; k];
-                for r in 0..n {
-                    let rb = &raw[r * row_b..(r + 1) * row_b];
-                    dequant_row_aarch64_fast("w_test", quant, rb, k, 1.0, &mut w_f32).unwrap();
-                    for tok in 0..m {
-                        let ref_f32: f32 = w_f32
-                            .iter()
-                            .zip(&inputs[tok * k..(tok + 1) * k])
-                            .map(|(&wv, &xv)| wv * xv)
-                            .sum();
-                        let got = out_q8[tok * n + r];
-                        let tol = ref_f32.abs().max(1.0) * 1e-3;
+                let uses_i8mm = matches!(
+                    quant,
+                    QuantType::Q8_0
+                        | QuantType::Q4_0
+                        | QuantType::Q5_0
+                        | QuantType::Q4_K_M
+                        | QuantType::Q5_K
+                        | QuantType::Q6_K
+                        | QuantType::TQ2_0
+                        | QuantType::I2_S
+                ) && crate::aarch64_m5::probe_aarch64_capabilities().i8mm;
+                let uses_f32_sgemm = m >= 16 && !uses_i8mm;
+                if uses_f32_sgemm {
+                    let mut w_f32 = vec![0.0_f32; k];
+                    for r in 0..n {
+                        let rb = &raw[r * row_b..(r + 1) * row_b];
+                        dequant_row_aarch64_fast("w_test", quant, rb, k, 1.0, &mut w_f32).unwrap();
+                        for tok in 0..m {
+                            let ref_f32: f32 = w_f32
+                                .iter()
+                                .zip(&inputs[tok * k..(tok + 1) * k])
+                                .map(|(&wv, &xv)| wv * xv)
+                                .sum();
+                            let got = out_q8[tok * n + r];
+                            let tol = ref_f32.abs().max(1.0) * 1e-3;
+                            assert!(
+                                (got - ref_f32).abs() <= tol,
+                                "{quant:?} f32 sgemm tok={tok} row={r}: got={got} vs exact={ref_f32}"
+                            );
+                        }
+                    }
+                } else {
+                    for idx in 0..out_q8.len() {
+                        let got = out_q8[idx];
+                        let exp = out_ref_q8[idx];
+                        let tol = exp.abs().max(1.0) * 1e-3;
                         assert!(
-                            (got - ref_f32).abs() <= tol,
-                            "{quant:?} f32 sgemm tok={tok} row={r}: got={got} vs exact={ref_f32}"
+                            (got - exp).abs() <= tol,
+                            "{quant:?} q8 gemm idx={idx}: got={got} vs m1_q8={exp}"
                         );
                     }
                 }

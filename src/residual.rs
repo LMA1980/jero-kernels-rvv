@@ -60,6 +60,7 @@ pub fn ngpt_residual_lerp_inplace_f32(
 /// # Errors
 ///
 /// Returns [`K3Error::TensorBoundsError`] if `cur` is empty or if slice lengths mismatch.
+#[allow(clippy::too_many_lines, clippy::similar_names)]
 pub fn ngpt_residual_lerp_in_place(
     residual: &[f32],
     cur: &mut [f32],
@@ -71,7 +72,104 @@ pub fn ngpt_residual_lerp_in_place(
     {
         ngpt_residual_lerp_in_place_rvv(residual, cur, alpha_weight, alpha_scale, eps)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let len = cur.len();
+        if len == 0
+            || residual.len() != len
+            || alpha_weight.len() != len
+            || !alpha_scale.is_finite()
+            || !eps.is_finite()
+            || eps < 0.0
+        {
+            return ngpt_residual_lerp_in_place_scalar(
+                residual,
+                cur,
+                alpha_weight,
+                alpha_scale,
+                eps,
+            );
+        }
+        // SAFETY: NEON is mandatory on aarch64 and slice lengths match `len`.
+        unsafe {
+            use core::arch::aarch64::{
+                vabsq_f32, vaddq_f32, vaddvq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vmaxq_f32,
+                vminq_f32, vmulq_f32, vst1q_f32, vsubq_f32,
+            };
+            let pr = residual.as_ptr();
+            let pc = cur.as_mut_ptr();
+            let pa = alpha_weight.as_ptr();
+            let mut rsq = vdupq_n_f32(0.0);
+            let mut csq = vdupq_n_f32(0.0);
+            let mut i = 0_usize;
+            while i + 4 <= len {
+                let rv = vld1q_f32(pr.add(i));
+                let cv = vld1q_f32(pc.add(i));
+                rsq = vfmaq_f32(rsq, rv, rv);
+                csq = vfmaq_f32(csq, cv, cv);
+                i += 4;
+            }
+            let mut r_sum = vaddvq_f32(rsq);
+            let mut c_sum = vaddvq_f32(csq);
+            while i < len {
+                let rv = *pr.add(i);
+                let cv = *pc.add(i);
+                r_sum += rv * rv;
+                c_sum += cv * cv;
+                i += 1;
+            }
+            let r_den = (r_sum + eps).sqrt();
+            let c_den = (c_sum + eps).sqrt();
+            let r_inv = if r_den > 0.0 { 1.0_f32 / r_den } else { 0.0 };
+            let c_inv = if c_den > 0.0 { 1.0_f32 / c_den } else { 0.0 };
+            let v_rinv = vdupq_n_f32(r_inv);
+            let v_cinv = vdupq_n_f32(c_inv);
+            let v_ascale = vdupq_n_f32(alpha_scale);
+            let v_zero = vdupq_n_f32(0.0);
+            let v_one = vdupq_n_f32(1.0);
+            let mut osq = vdupq_n_f32(0.0);
+            i = 0;
+            while i + 4 <= len {
+                let rn = vmulq_f32(vld1q_f32(pr.add(i)), v_rinv);
+                let cn = vmulq_f32(vld1q_f32(pc.add(i)), v_cinv);
+                let eff = vminq_f32(
+                    v_one,
+                    vmaxq_f32(v_zero, vabsq_f32(vmulq_f32(vld1q_f32(pa.add(i)), v_ascale))),
+                );
+                let out = vfmaq_f32(rn, eff, vsubq_f32(cn, rn));
+                osq = vfmaq_f32(osq, out, out);
+                vst1q_f32(pc.add(i), out);
+                i += 4;
+            }
+            let mut o_sum = vaddvq_f32(osq);
+            while i < len {
+                let rn = *pr.add(i) * r_inv;
+                let cn = *pc.add(i) * c_inv;
+                let eff = (*pa.add(i) * alpha_scale).abs().clamp(0.0, 1.0);
+                let out = rn + eff * (cn - rn);
+                o_sum += out * out;
+                *pc.add(i) = out;
+                i += 1;
+            }
+            let o_den = (o_sum + eps).sqrt();
+            if o_den > 0.0 {
+                let v_oinv = vdupq_n_f32(1.0_f32 / o_den);
+                i = 0;
+                while i + 4 <= len {
+                    vst1q_f32(pc.add(i), vmulq_f32(vld1q_f32(pc.add(i)), v_oinv));
+                    i += 4;
+                }
+                let o_inv = 1.0_f32 / o_den;
+                while i < len {
+                    *pc.add(i) *= o_inv;
+                    i += 1;
+                }
+            }
+            let _ = vaddq_f32;
+        }
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         ngpt_residual_lerp_in_place_scalar(residual, cur, alpha_weight, alpha_scale, eps)
     }

@@ -684,7 +684,9 @@ pub fn gemm_i8_ime<F>(
             sink(mt, nt, &c);
         }
     }
-    IME_TILE_CALLS.fetch_add(issued, Ordering::Relaxed);
+    if issued > 0 {
+        IME_TILE_CALLS.fetch_add(issued, Ordering::Relaxed);
+    }
 }
 
 /// Portable scalar int8 dot product with exact `i32` accumulation.

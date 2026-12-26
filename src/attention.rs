@@ -11,7 +11,7 @@ use std::ops::Range;
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 use crate::dot_product_f32_rvv;
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 use crate::dot_product_f32_scalar;
 
 #[inline]
@@ -20,7 +20,11 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     {
         dot_product_f32_rvv(a, b)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_product_f32_neon(a, b)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_product_f32_scalar(a, b)
     }
@@ -78,7 +82,11 @@ pub(crate) fn axpy_f32(out: &mut [f32], x: &[f32], alpha: f32) {
     {
         axpy_f32_rvv(out, x, alpha);
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::axpy_f32_neon(out, x, alpha);
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         for (dst, &val) in out.iter_mut().zip(x) {
             *dst += alpha * val;
@@ -571,6 +579,27 @@ fn gqa_attend_head_into(
     scores: &mut [f32],
 ) {
     let active_len = valid_end.saturating_sub(valid_start);
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if config.logit_softcap.is_none()
+        && active_len > 0
+        && (16..=256).contains(&head_dim)
+        && (head_dim % 16 == 0)
+    {
+        crate::aarch64_m5::gqa_attend_head_neon(
+            out_slice,
+            q_slice,
+            k_cache,
+            v_cache,
+            head_dim,
+            kv_row_stride,
+            kv_head_offset,
+            valid_start,
+            valid_end,
+            config.scale,
+            scores,
+        );
+        return;
+    }
     for (slot, s) in scores.iter_mut().zip(valid_start..valid_end) {
         let kv_off = s * kv_row_stride + kv_head_offset;
         let k_slice = &k_cache[kv_off..kv_off + head_dim];
@@ -664,6 +693,7 @@ fn gqa_max_active_len(config: AttentionMaskConfig, m: usize, total_seq_len: usiz
     clippy::too_many_arguments,
     reason = "head-parallel single-token GQA decode dispatcher"
 )]
+#[allow(clippy::too_many_lines)]
 fn gqa_decode_parallel_heads_into(
     out: &mut [f32],
     q: &[f32],
@@ -682,6 +712,78 @@ fn gqa_decode_parallel_heads_into(
         .sliding_window
         .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
     let active_len = valid_end.saturating_sub(valid_start);
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    {
+        let local_q_heads = out.len() / head_dim;
+        if local_q_heads >= 4
+            && local_q_heads
+                .saturating_mul(active_len)
+                .saturating_mul(head_dim)
+                >= 65_536
+            && rayon::current_num_threads() > 1
+        {
+            let out_addr = out.as_mut_ptr() as usize;
+            let workers = rayon::current_num_threads().min(local_q_heads).min(8);
+            let dispatched =
+                crate::aarch64_m5::try_spin_parallel_tiles(workers, local_q_heads, &|local_q_h| {
+                    let kv_h = kv_head_range.start + local_q_h / group_size;
+                    let g = local_q_h % group_size;
+                    let global_q_h = kv_h * group_size + g;
+                    let kv_head_offset = kv_h * head_dim;
+                    let q_slice = &q[global_q_h * head_dim..][..head_dim];
+                    let mut stack_scores = [0.0_f32; 2048];
+                    let scores = &mut stack_scores[..active_len];
+                    // SAFETY: Each `local_q_h` writes disjoint `[local_q_h * head_dim..]` slice.
+                    let out_slice = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (out_addr as *mut f32).add(local_q_h * head_dim),
+                            head_dim,
+                        )
+                    };
+                    gqa_attend_head_into(
+                        out_slice,
+                        q_slice,
+                        k_cache,
+                        v_cache,
+                        head_dim,
+                        kv_row_stride,
+                        kv_head_offset,
+                        valid_start,
+                        valid_end,
+                        config,
+                        scores,
+                    );
+                });
+            if dispatched {
+                return;
+            }
+        }
+    }
+    if out.len().saturating_mul(active_len) < 65_536 {
+        for (local_q_h, out_slice) in out.chunks_exact_mut(head_dim).enumerate() {
+            let kv_h = kv_head_range.start + local_q_h / group_size;
+            let g = local_q_h % group_size;
+            let global_q_h = kv_h * group_size + g;
+            let kv_head_offset = kv_h * head_dim;
+            let q_slice = &q[global_q_h * head_dim..][..head_dim];
+            let mut stack_scores = [0.0_f32; 2048];
+            let scores = &mut stack_scores[..active_len];
+            gqa_attend_head_into(
+                out_slice,
+                q_slice,
+                k_cache,
+                v_cache,
+                head_dim,
+                kv_row_stride,
+                kv_head_offset,
+                valid_start,
+                valid_end,
+                config,
+                scores,
+            );
+        }
+        return;
+    }
     out.par_chunks_exact_mut(head_dim)
         .enumerate()
         .for_each(|(local_q_h, out_slice)| {
@@ -719,6 +821,7 @@ fn gqa_decode_parallel_heads_into(
     clippy::too_many_arguments,
     reason = "strided KV-cache prefill with KV-head range and caller scratch"
 )]
+#[allow(clippy::too_many_lines)]
 pub fn gqa_causal_attention_prefill_strided_kv_f32(
     out: &mut [f32],
     q: &[f32],
@@ -783,6 +886,32 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
         return Ok(());
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if m >= 64
+        && total_seq_len >= 64
+        && m.saturating_mul(total_seq_len)
+            .saturating_mul(n_heads_q)
+            .saturating_mul(head_dim)
+            >= 16_777_216
+        && config.logit_softcap.is_none()
+        && crate::aarch64_m5::gqa_causal_prefill_accelerate(
+            out,
+            q,
+            k_cache,
+            v_cache,
+            m,
+            n_heads_q,
+            head_dim,
+            total_seq_len,
+            kv_row_stride,
+            &kv_head_range,
+            group_size,
+            config,
+        )
+    {
+        return Ok(());
+    }
+
     #[cfg(not(miri))]
     if m >= 4
         && m.saturating_mul(local_q_heads) >= 16
@@ -790,6 +919,49 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
         && rayon::current_thread_index().is_some()
         && rayon::current_num_threads() > 1
     {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let out_addr = out.as_mut_ptr() as usize;
+            let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(
+                rayon::current_num_threads(),
+                m,
+                &|m_idx| {
+                    let query_pos = config.start_pos + m_idx;
+                    let valid_end = (query_pos + 1).min(total_seq_len);
+                    let valid_start = config
+                        .sliding_window
+                        .map_or(0, |w| query_pos.saturating_add(1).saturating_sub(w));
+                    let active_len = valid_end.saturating_sub(valid_start);
+                    let mut stack_scores = [0.0_f32; 2048];
+                    let score_buf = &mut stack_scores[..active_len];
+                    // SAFETY: Each `m_idx` writes disjoint `[m_idx * q_stride..]` slice.
+                    let out_tok = unsafe {
+                        core::slice::from_raw_parts_mut(
+                            (out_addr as *mut f32).add(m_idx * q_stride),
+                            q_stride,
+                        )
+                    };
+                    gqa_prefill_single_query(
+                        out_tok,
+                        q,
+                        k_cache,
+                        v_cache,
+                        m_idx,
+                        n_heads_q,
+                        head_dim,
+                        total_seq_len,
+                        kv_row_stride,
+                        &kv_head_range,
+                        group_size,
+                        config,
+                        score_buf,
+                    );
+                },
+            );
+            if dispatched {
+                return Ok(());
+            }
+        }
         out.par_chunks_exact_mut(q_stride)
             .enumerate()
             .for_each(|(m_idx, out_tok)| {
@@ -851,6 +1023,7 @@ pub fn gqa_causal_attention_prefill_strided_kv_f32(
 /// Returns [`K3Error::CapabilityMismatch`] if `seq_len`, `n_heads`, `head_dim`, or element counts
 /// overflow/are zero, and [`K3Error::TensorBoundsError`] if any buffer length mismatches.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 pub fn bidirectional_attention_f32(
     out: &mut [f32],
     q: &[f32],
@@ -1158,6 +1331,7 @@ fn validate_deberta_buffers(
     Ok((hidden, num_buckets))
 }
 
+#[cfg(any(not(all(target_os = "macos", target_arch = "aarch64")), miri))]
 fn softmax_scores_inplace_scalar(scores: &mut [f32]) {
     if scores.is_empty() {
         return;
@@ -1374,7 +1548,17 @@ pub(crate) fn softmax_scores_inplace(scores: &mut [f32]) {
     {
         softmax_scores_inplace_rvv(scores);
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::softmax_scores_inplace_neon(scores);
+    }
+    #[cfg(any(
+        not(any(
+            target_arch = "riscv64",
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
+        miri
+    ))]
     {
         softmax_scores_inplace_scalar(scores);
     }
@@ -1496,6 +1680,7 @@ pub fn deberta_disentangled_attention_f32(
     clippy::too_many_arguments,
     reason = "MLA kernel takes explicit absorbed query, latent KV cache, and geometry parameters"
 )]
+#[allow(clippy::too_many_lines)]
 pub fn mla_absorbed_attention_f32(
     out_latent: &mut [f32],
     q_nope: &[f32],
@@ -1623,6 +1808,7 @@ pub fn mla_absorbed_attention_f32(
     clippy::too_many_arguments,
     reason = "recurrent state update takes explicit QKV, decay gate, beta, and geometry parameters"
 )]
+#[allow(clippy::too_many_lines)]
 pub fn gated_deltanet_step_f32(
     state: &mut [f32],
     out: &mut [f32],
@@ -1699,6 +1885,34 @@ pub fn gated_deltanet_step_f32(
 
     #[cfg(not(miri))]
     if n_heads >= 4 && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let state_addr = state.as_mut_ptr() as usize;
+            let out_addr = out.as_mut_ptr() as usize;
+            let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(
+                rayon::current_num_threads(),
+                n_heads,
+                &|head_idx| {
+                    // SAFETY: Each `head_idx` owns disjoint state and output head slices.
+                    let (s_h, out_h) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (state_addr as *mut f32).add(head_idx * head_state_len),
+                                head_state_len,
+                            ),
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(head_idx * head_dim),
+                                head_dim,
+                            ),
+                        )
+                    };
+                    update_head(head_idx, s_h, out_h);
+                },
+            );
+            if dispatched {
+                return Ok(());
+            }
+        }
         state
             .par_chunks_exact_mut(head_state_len)
             .zip(out.par_chunks_exact_mut(head_dim))

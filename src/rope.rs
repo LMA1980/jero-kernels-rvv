@@ -568,6 +568,7 @@ pub fn apply_rope_with_inv_freq(
 ///
 /// Returns [`K3Error::TensorBoundsError`] if `head_dim`, `rotary_dim`, or `qk.len()` bounds are invalid.
 /// Returns [`K3Error::CapabilityMismatch`] if `inv_freq.len() != rotary_dim / 2`.
+#[allow(clippy::too_many_lines)]
 pub fn apply_rope_with_inv_freq_and_layout(
     qk: &mut [f32],
     head_dim: usize,
@@ -591,6 +592,96 @@ pub fn apply_rope_with_inv_freq_and_layout(
 
     if pos == 0 || num_heads == 0 {
         return Ok(());
+    }
+
+    #[cfg(not(miri))]
+    if half <= ROPE_STACK_PAIR_CAP {
+        #[derive(Clone, Copy)]
+        struct RopeStackSlot {
+            freq_hash: u64,
+            pos: usize,
+            half: usize,
+            cos: [f32; ROPE_STACK_PAIR_CAP],
+            sin: [f32; ROPE_STACK_PAIR_CAP],
+        }
+        thread_local! {
+            static TLS_ROPE_CACHE: core::cell::RefCell<[RopeStackSlot; 2]> =
+                const {
+                    core::cell::RefCell::new([
+                        RopeStackSlot {
+                            freq_hash: 0,
+                            pos: usize::MAX,
+                            half: 0,
+                            cos: [0.0; ROPE_STACK_PAIR_CAP],
+                            sin: [0.0; ROPE_STACK_PAIR_CAP],
+                        },
+                        RopeStackSlot {
+                            freq_hash: 0,
+                            pos: usize::MAX,
+                            half: 0,
+                            cos: [0.0; ROPE_STACK_PAIR_CAP],
+                            sin: [0.0; ROPE_STACK_PAIR_CAP],
+                        },
+                    ])
+                };
+        }
+        let mut freq_hash = 0xcbf2_9ce4_8422_2325_u64 ^ (half as u64);
+        for &f in inv_freq {
+            freq_hash ^= u64::from(f.to_bits());
+            freq_hash = freq_hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        let cached = TLS_ROPE_CACHE.try_with(|cell| {
+            let mut slots = cell.borrow_mut();
+            let hit_idx = if slots[0].freq_hash == freq_hash
+                && slots[0].pos == pos
+                && slots[0].half == half
+            {
+                Some(0)
+            } else if slots[1].freq_hash == freq_hash
+                && slots[1].pos == pos
+                && slots[1].half == half
+            {
+                Some(1)
+            } else {
+                None
+            };
+            if let Some(idx) = hit_idx {
+                return apply_rope_with_cos_sin(
+                    qk,
+                    num_heads,
+                    head_dim,
+                    rotary_dim,
+                    rope_type,
+                    &slots[idx].cos[..half],
+                    &slots[idx].sin[..half],
+                );
+            }
+            let write_idx = usize::from(slots[0].pos == pos);
+            let slot = &mut slots[write_idx];
+            compute_rope_cos_sin(
+                pos,
+                10_000.0_f32,
+                1.0_f32,
+                Some(inv_freq),
+                &mut slot.cos[..half],
+                &mut slot.sin[..half],
+            )?;
+            slot.freq_hash = freq_hash;
+            slot.pos = pos;
+            slot.half = half;
+            apply_rope_with_cos_sin(
+                qk,
+                num_heads,
+                head_dim,
+                rotary_dim,
+                rope_type,
+                &slot.cos[..half],
+                &slot.sin[..half],
+            )
+        });
+        if let Ok(res) = cached {
+            return res;
+        }
     }
 
     if half <= ROPE_STACK_PAIR_CAP {

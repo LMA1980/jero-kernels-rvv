@@ -33,7 +33,15 @@ pub mod vision;
 
 pub use embed as embedding;
 
-pub use aarch64_m5::{Aarch64IsaCapabilities, parse_simulated_m5_caps, probe_aarch64_capabilities};
+pub use aarch64_m5::{
+    Aarch64IsaCapabilities, DebertaMpsLayerRef, SingleThreadedBlasScope,
+    deberta_disentangled_attention_prevalidated, enter_single_threaded_blas_scope,
+    is_f32_slice_finite_fast, parse_simulated_m5_caps, probe_aarch64_capabilities,
+    sgemm_nt_accelerate_prevalidated, try_mps_bitnet_mlp_sublayer_nt, try_mps_deberta_all_layers,
+    try_mps_deberta_post_attn_and_next_qkv, try_mps_deberta_qkv, try_mps_dory_mlp_sublayer_nt,
+    try_mps_dory_wo_l2norm_nt, try_mps_gemm_cached_with_id, try_mps_gemm_quant_group_nt,
+    try_mps_relu2_ffn_nt, try_mps_swiglu_ffn_nt, try_parallel_for_m5,
+};
 pub use attention::{
     AttentionMaskConfig, bidirectional_attention_f32, compute_deberta_rel_pos_bucket,
     deberta_attention_scale, deberta_disentangled_attention_f32, gated_deltanet_step_f32,
@@ -155,25 +163,27 @@ pub use quant::{
     dequantize_q4_1_block, dequantize_q5_0, dequantize_q5_0_block, dequantize_q5_1_block,
     dequantize_q5_k_block, dequantize_q5_k_block_struct, dequantize_q6_k_block,
     dequantize_q8_0_block, dequantize_row_bytes, dequantize_tensor_row, dequantize_token_row,
-    f16_to_f32_finite_fast, gemv_i2_s_q8_0, gemv_iq4_nl_q8_0, gemv_q2_k_q8_k, gemv_q3_k_q8_k,
-    gemv_q4_0_q8_0, gemv_q4_0_q8_0_4x, gemv_q4_1_q8_0, gemv_q4_k_q8_k, gemv_q5_0_q8_0,
-    gemv_q5_0_q8_0_4x, gemv_q5_1_q8_0, gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0,
-    gemv_q8_0_q8_0_4x, gemv_tq1_0_q8_k, gemv_tq2_0_q8_k, matmul_f32_rows_parallel,
-    matmul_quant_parallel, matvec_prequant_i2_s, matvec_prequant_iq4_nl, matvec_prequant_q2_k,
-    matvec_prequant_q3_k, matvec_prequant_q4_0, matvec_prequant_q4_1, matvec_prequant_q4_k,
-    matvec_prequant_q5_0, matvec_prequant_q5_1, matvec_prequant_q5_k, matvec_prequant_q6_k,
-    matvec_prequant_q8_0, matvec_prequant_tq1_0, matvec_prequant_tq2_0, matvec_q5_k,
-    matvec_q5_k_slice, quant_q8, quantize_row_q8_0, quantize_row_q8_0_f32,
-    quantize_row_q8_0_in_scope, quantize_row_q8_0_in_scratch, quantize_row_q8_k,
-    quantize_row_q8_k_in_scope, quantize_row_q8_k_in_scratch, read_i2_s_trailer_scale,
-    unpack_i2_s_block_i8, unpack_iq4_nl_block_i8, unpack_q2_k_block_i8, unpack_q3_k_block_i8,
-    unpack_q4_1_block_i8, unpack_q5_0_block_i8, unpack_q5_1_block_i8, validate_q5_k_dimensions,
-    vec_dot_bf16, vec_dot_bf16_scalar, vec_dot_f16, vec_dot_f16_scalar, vec_dot_i2_s,
-    vec_dot_iq4_nl, vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_0_q8_0,
-    vec_dot_q4_0_scalar, vec_dot_q4_1, vec_dot_q4_k_q8_k, vec_dot_q5_0, vec_dot_q5_0_q8_0,
-    vec_dot_q5_0_q8_0_blocks, vec_dot_q5_1, vec_dot_q5_k, vec_dot_q5_k_q8_k, vec_dot_q5_k_scalar,
-    vec_dot_q6_k, vec_dot_q6_k_q8_k, vec_dot_q6_k_scalar, vec_dot_q8_0, vec_dot_q8_0_q8_0,
-    vec_dot_q8_0_scalar, vec_dot_tq1_0_q8_k, vec_dot_tq2_0_q8_k,
+    f16_to_f32_finite_fast, gemv_i2_s_q8_0, gemv_iq4_nl_q8_0, gemv_multi_input_bf16_group,
+    gemv_multi_input_q8_0_group, gemv_prequant_group_q8_0, gemv_prequant_group_q8k, gemv_q2_k_q8_k,
+    gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_0_q8_0_4x, gemv_q4_1_q8_0, gemv_q4_k_q8_k,
+    gemv_q5_0_q8_0, gemv_q5_0_q8_0_4x, gemv_q5_1_q8_0, gemv_q5_k_q8_k, gemv_q6_k_q8_k,
+    gemv_q8_0_q8_0, gemv_q8_0_q8_0_4x, gemv_swiglu_pair_q8_0, gemv_swiglu_pair_q8k,
+    gemv_tq1_0_q8_k, gemv_tq2_0_q8_k, matmul_f32_rows_parallel, matmul_quant_parallel,
+    matvec_prequant_i2_s, matvec_prequant_iq4_nl, matvec_prequant_q2_k, matvec_prequant_q3_k,
+    matvec_prequant_q4_0, matvec_prequant_q4_1, matvec_prequant_q4_k, matvec_prequant_q5_0,
+    matvec_prequant_q5_1, matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0,
+    matvec_prequant_tq1_0, matvec_prequant_tq2_0, matvec_q5_k, matvec_q5_k_slice, quant_q8,
+    quantize_row_q8_0, quantize_row_q8_0_f32, quantize_row_q8_0_in_scope,
+    quantize_row_q8_0_in_scratch, quantize_row_q8_k, quantize_row_q8_k_in_scope,
+    quantize_row_q8_k_in_scratch, read_i2_s_trailer_scale, unpack_i2_s_block_i8,
+    unpack_iq4_nl_block_i8, unpack_q2_k_block_i8, unpack_q3_k_block_i8, unpack_q4_1_block_i8,
+    unpack_q5_0_block_i8, unpack_q5_1_block_i8, validate_q5_k_dimensions, vec_dot_bf16,
+    vec_dot_bf16_scalar, vec_dot_f16, vec_dot_f16_scalar, vec_dot_i2_s, vec_dot_iq4_nl,
+    vec_dot_q2_k, vec_dot_q3_k, vec_dot_q4_0, vec_dot_q4_0_q8_0, vec_dot_q4_0_scalar, vec_dot_q4_1,
+    vec_dot_q4_k_q8_k, vec_dot_q5_0, vec_dot_q5_0_q8_0, vec_dot_q5_0_q8_0_blocks, vec_dot_q5_1,
+    vec_dot_q5_k, vec_dot_q5_k_q8_k, vec_dot_q5_k_scalar, vec_dot_q6_k, vec_dot_q6_k_q8_k,
+    vec_dot_q6_k_scalar, vec_dot_q8_0, vec_dot_q8_0_q8_0, vec_dot_q8_0_scalar, vec_dot_tq1_0_q8_k,
+    vec_dot_tq2_0_q8_k,
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 pub use quant::{

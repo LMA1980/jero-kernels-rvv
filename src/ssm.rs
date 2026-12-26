@@ -466,6 +466,7 @@ fn rwkv7_state_row_update_rvv(
     }
 }
 
+#[cfg(any(not(target_arch = "aarch64"), miri))]
 #[inline]
 fn rwkv7_state_row_update(
     s_row: &mut [f32],
@@ -479,11 +480,7 @@ fn rwkv7_state_row_update(
     {
         rwkv7_state_row_update_rvv(s_row, w_h, b_h, k_h, sa_i, v_i);
     }
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        crate::aarch64_m5::rwkv7_state_row_update_neon(s_row, w_h, b_h, k_h, sa_i, v_i);
-    }
-    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
+    #[cfg(any(not(target_arch = "riscv64"), miri))]
     {
         for (((s_el, &w_el), &b_el), &k_el) in s_row.iter_mut().zip(w_h).zip(b_h).zip(k_h) {
             let w_clamped = w_el.clamp(0.0_f32, 1.0_f32);
@@ -556,6 +553,46 @@ pub fn rwkv7_wkv_delta_rule_step_f32(
     }
 
     let head_state_len = head_size * head_size;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if expected_state >= 65_536 && n_heads >= 4 && rayon::current_num_threads() > 1 {
+        let state_addr = state.as_mut_ptr() as usize;
+        let out_addr = out.as_mut_ptr() as usize;
+        let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(
+            rayon::current_num_threads().min(5),
+            n_heads,
+            &|head_idx| {
+                let base = head_idx * head_size;
+                // SAFETY: Each `head_idx` owns disjoint `[head_idx * head_state_len ..]` and
+                // `[head_idx * head_size ..]` slices in `state` and `out`.
+                let (s_h, out_h) = unsafe {
+                    (
+                        core::slice::from_raw_parts_mut(
+                            (state_addr as *mut f32).add(head_idx * head_state_len),
+                            head_state_len,
+                        ),
+                        core::slice::from_raw_parts_mut(
+                            (out_addr as *mut f32).add(base),
+                            head_size,
+                        ),
+                    )
+                };
+                crate::aarch64_m5::rwkv7_wkv_head_step_neon(
+                    s_h,
+                    out_h,
+                    &r_vec[base..base + head_size],
+                    &w_decay[base..base + head_size],
+                    &k_vec[base..base + head_size],
+                    &v_vec[base..base + head_size],
+                    &a_vec[base..base + head_size],
+                    &b_vec[base..base + head_size],
+                    head_size,
+                );
+            },
+        );
+        if dispatched {
+            return Ok(());
+        }
+    }
     for head_idx in 0..n_heads {
         let base = head_idx * head_size;
         let r_h = &r_vec[base..base + head_size];
@@ -567,6 +604,13 @@ pub fn rwkv7_wkv_delta_rule_step_f32(
         let out_h = &mut out[base..base + head_size];
         let s_h = &mut state[head_idx * head_state_len..(head_idx + 1) * head_state_len];
 
+        #[cfg(all(target_arch = "aarch64", not(miri)))]
+        {
+            crate::aarch64_m5::rwkv7_wkv_head_step_neon(
+                s_h, out_h, r_h, w_h, k_h, v_h, a_h, b_h, head_size,
+            );
+        }
+        #[cfg(any(not(target_arch = "aarch64"), miri))]
         for row_idx in 0..head_size {
             let s_row = &mut s_h[row_idx * head_size..(row_idx + 1) * head_size];
             let sa_i = dot_f32(s_row, a_h);
