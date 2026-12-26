@@ -12,6 +12,7 @@ use jero_core::{BlockQ5_K, K3Error, QuantType, TensorView};
 #[cfg(not(miri))]
 use rayon::prelude::*;
 #[cfg(not(miri))]
+#[cfg(not(any(target_arch = "aarch64", miri)))]
 use std::sync::OnceLock;
 
 use crate::bf16_to_f32_finite;
@@ -20,10 +21,10 @@ use crate::dot_product_f32_rvv;
 use crate::dot_product_f32_scalar;
 pub use crate::f16_to_f32_finite;
 
-#[cfg(not(miri))]
+#[cfg(not(any(target_arch = "aarch64", miri)))]
 static F16_TO_F32_LUT: OnceLock<Box<[f32; 65_536]>> = OnceLock::new();
 
-#[cfg(not(miri))]
+#[cfg(not(any(target_arch = "aarch64", miri)))]
 #[inline]
 fn f16_lut() -> &'static [f32; 65_536] {
     F16_TO_F32_LUT.get_or_init(|| {
@@ -42,12 +43,33 @@ fn f16_lut() -> &'static [f32; 65_536] {
     })
 }
 
-/// Converts an IEEE 754 `f16` bit pattern to finite `f32` via a L2-resident 65,536-entry lookup
-/// table (256 KiB), matching [`f16_to_f32_finite`] bit-for-bit without per-element branching.
+/// Converts an IEEE 754 `f16` bit pattern to finite `f32` via hardware `fcvt s, h` on `aarch64`
+/// (zero allocation) or an L2-resident 65,536-entry lookup table (256 KiB) on other targets,
+/// matching [`f16_to_f32_finite`] bit-for-bit.
 #[must_use]
 #[inline]
 pub fn f16_to_f32_finite_fast(bits: u16) -> f32 {
-    #[cfg(not(miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        if (bits & 0x7C00) == 0x7C00 {
+            return 0.0_f32;
+        }
+        let out: f32;
+        // SAFETY: `fmov s, w` and `fcvt s, h` are baseline ARMv8-A FP instructions with no
+        // memory access; `NaN`/`Inf` exponents (`0x7C00`) are clamped to `0.0` above.
+        unsafe {
+            core::arch::asm!(
+                "fmov {tmp:s}, {b:w}",
+                "fcvt {out:s}, {tmp:h}",
+                b = in(reg) u32::from(bits),
+                tmp = out(vreg) _,
+                out = out(vreg) out,
+                options(nomem, nostack, pure),
+            );
+        }
+        out
+    }
+    #[cfg(not(any(target_arch = "aarch64", miri)))]
     {
         f16_lut()[usize::from(bits)]
     }
@@ -2628,9 +2650,26 @@ pub fn vec_dot_f16(
         let raw_bytes = weights.as_bytes();
         let stride_bytes = cols * 2;
         run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
-            for (r, slot) in out_chunk.iter_mut().enumerate() {
+            let n_rows = out_chunk.len();
+            let rows4 = (n_rows / 4) * 4;
+            let mut r = 0_usize;
+            while r < rows4 {
+                let o0 = r * stride_bytes;
+                let vals = crate::aarch64_m5::dot_f16_4row_neon(
+                    &raw[o0..o0 + stride_bytes],
+                    &raw[o0 + stride_bytes..o0 + 2 * stride_bytes],
+                    &raw[o0 + 2 * stride_bytes..o0 + 3 * stride_bytes],
+                    &raw[o0 + 3 * stride_bytes..o0 + 4 * stride_bytes],
+                    input,
+                );
+                out_chunk[r..r + 4].copy_from_slice(&vals);
+                r += 4;
+            }
+            while r < n_rows {
                 let off = r * stride_bytes;
-                *slot = crate::aarch64_m5::dot_f16_row_neon(&raw[off..off + stride_bytes], input);
+                out_chunk[r] =
+                    crate::aarch64_m5::dot_f16_row_neon(&raw[off..off + stride_bytes], input);
+                r += 1;
             }
         });
         Ok(())
@@ -2748,9 +2787,26 @@ pub fn vec_dot_bf16(
         let raw_bytes = weights.as_bytes();
         let stride_bytes = cols * 2;
         run_parallel_4row_raw(output, raw_bytes, rows, stride_bytes, &|out_chunk, raw| {
-            for (r, slot) in out_chunk.iter_mut().enumerate() {
+            let n_rows = out_chunk.len();
+            let rows4 = (n_rows / 4) * 4;
+            let mut r = 0_usize;
+            while r < rows4 {
+                let o0 = r * stride_bytes;
+                let vals = crate::aarch64_m5::dot_bf16_4row_neon(
+                    &raw[o0..o0 + stride_bytes],
+                    &raw[o0 + stride_bytes..o0 + 2 * stride_bytes],
+                    &raw[o0 + 2 * stride_bytes..o0 + 3 * stride_bytes],
+                    &raw[o0 + 3 * stride_bytes..o0 + 4 * stride_bytes],
+                    input,
+                );
+                out_chunk[r..r + 4].copy_from_slice(&vals);
+                r += 4;
+            }
+            while r < n_rows {
                 let off = r * stride_bytes;
-                *slot = crate::aarch64_m5::dot_bf16_row_neon(&raw[off..off + stride_bytes], input);
+                out_chunk[r] =
+                    crate::aarch64_m5::dot_bf16_row_neon(&raw[off..off + stride_bytes], input);
+                r += 1;
             }
         });
         Ok(())

@@ -2851,16 +2851,27 @@ fn execute_gemm_repacked_rows(
             #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
             if vlen_sim_bits.is_none() && m >= 2 && sub_n >= 8 && weights.cols >= 16 {
                 let k = weights.cols;
-                let mut a_contig = Vec::with_capacity(m * k);
-                for r_m in 0..m {
-                    a_contig.extend_from_slice(&act.f32_row(r_m)[..k]);
-                }
-                let mut b_contig = Vec::with_capacity(sub_n * k);
-                for r_n in row_range.clone() {
-                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
-                    b_contig.extend_from_slice(&Aligned128::slice_as_f32(w_blocks)[..k]);
-                }
-                if crate::aarch64_m5::sgemm_nt_accelerate(m, sub_n, k, &a_contig, &b_contig, out) {
+                let lda = act.k_blocks32 * F32_PER_ALIGNED128;
+                let ldb = blocks_per_row * F32_PER_ALIGNED128;
+                let a_ptr = act.f32_row(0).as_ptr();
+                let b_ptr =
+                    Aligned128::slice_as_f32(&data[row_range.start * blocks_per_row..]).as_ptr();
+                // SAFETY: `act.f32_rows` and `RepackedStorage::DenseF32` are guaranteed finite
+                // (clamped during packing) with row strides `lda >= k`, `ldb >= k`, and `out`
+                // has `m * sub_n` writable elements.
+                if unsafe {
+                    crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                        m,
+                        sub_n,
+                        k,
+                        a_ptr,
+                        lda,
+                        b_ptr,
+                        ldb,
+                        out.as_mut_ptr(),
+                        sub_n,
+                    )
+                } {
                     return Ok(());
                 }
             }
@@ -2883,12 +2894,63 @@ fn execute_gemm_repacked_rows(
             blocks_per_row,
             data,
         } => {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+            if vlen_sim_bits.is_none() && m >= 2 && sub_n >= 8 && weights.cols >= 16 {
+                let k = weights.cols;
+                let lda = act.k_blocks32 * F32_PER_ALIGNED128;
+                let mut b_contig = vec![0.0_f32; sub_n * k];
+                for (local_n, r_n) in row_range.clone().enumerate() {
+                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                    let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..k];
+                    // SAFETY: `u16` slice reinterpreted as little-endian bytes for NEON dequantizer.
+                    let w_bytes =
+                        unsafe { core::slice::from_raw_parts(w_u16.as_ptr().cast::<u8>(), k * 2) };
+                    let dst_row = &mut b_contig[local_n * k..(local_n + 1) * k];
+                    if *is_bf16 {
+                        crate::aarch64_m5::dequantize_bf16_row_neon(w_bytes, dst_row);
+                    } else {
+                        crate::aarch64_m5::dequantize_f16_row_neon(w_bytes, dst_row);
+                    }
+                }
+                // SAFETY: `act.f32_rows` and NEON-dequantized `b_contig` are finite.
+                if unsafe {
+                    crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                        m,
+                        sub_n,
+                        k,
+                        act.f32_row(0).as_ptr(),
+                        lda,
+                        b_contig.as_ptr(),
+                        k,
+                        out.as_mut_ptr(),
+                        sub_n,
+                    )
+                } {
+                    return Ok(());
+                }
+            }
             for r_m in 0..m {
                 let x_row = act.f32_row(r_m);
                 let out_row = &mut out[r_m * sub_n..(r_m + 1) * sub_n];
                 for (local_n, r_n) in row_range.clone().enumerate() {
                     let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
                     let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..weights.cols];
+                    #[cfg(all(target_arch = "aarch64", not(miri)))]
+                    if vlen_sim_bits.is_none() {
+                        // SAFETY: `u16` slice reinterpreted as little-endian bytes on aarch64.
+                        let w_bytes = unsafe {
+                            core::slice::from_raw_parts(
+                                w_u16.as_ptr().cast::<u8>(),
+                                weights.cols * 2,
+                            )
+                        };
+                        out_row[local_n] = if *is_bf16 {
+                            crate::aarch64_m5::dot_bf16_row_neon(w_bytes, x_row)
+                        } else {
+                            crate::aarch64_m5::dot_f16_row_neon(w_bytes, x_row)
+                        };
+                        continue;
+                    }
                     out_row[local_n] =
                         eval_half_row_dot(w_u16, x_row, weights.cols, *is_bf16, vlen_sim_bits);
                 }
@@ -3074,7 +3136,52 @@ fn execute_gemm_repacked_rows(
                             }
                         }
 
-                        #[cfg(any(not(target_arch = "riscv64"), miri))]
+                        #[cfg(all(target_arch = "aarch64", not(miri)))]
+                        {
+                            let a_i8 = a_row_tiles;
+                            let b_i8 = Aligned128::slice_as_i8(b_row_tiles);
+                            let p_x_sums = x_sums_tile.map_or(core::ptr::null(), <[f32]>::as_ptr);
+                            let p_w_mins = w_mins_tile.map_or(core::ptr::null(), <[f32]>::as_ptr);
+                            if active_m == 1 {
+                                // SAFETY: `a_i8`/`b_i8` hold `scale_groups * cps * 128` bytes and
+                                // `acc_f32[..8]` holds 8 writable floats.
+                                unsafe {
+                                    crate::aarch64_m5::fused_tile_gemv_aarch64_1x8(
+                                        a_i8.as_ptr(),
+                                        b_i8.as_ptr(),
+                                        x_scales_tile.as_ptr(),
+                                        w_scales_tile.as_ptr(),
+                                        p_x_sums,
+                                        p_w_mins,
+                                        *scale_groups,
+                                        *chunks_per_scale,
+                                        acc_f32.as_mut_ptr(),
+                                    );
+                                }
+                            } else {
+                                // SAFETY: `a_i8`/`b_i8` hold `scale_groups * cps * 128` bytes and
+                                // `acc_f32` holds 64 writable floats.
+                                unsafe {
+                                    crate::aarch64_m5::fused_tile_gemm_aarch64_8x8(
+                                        a_i8.as_ptr(),
+                                        b_i8.as_ptr(),
+                                        x_scales_tile.as_ptr(),
+                                        w_scales_tile.as_ptr(),
+                                        p_x_sums,
+                                        p_w_mins,
+                                        *scale_groups,
+                                        *chunks_per_scale,
+                                        active_m,
+                                        acc_f32.as_mut_ptr(),
+                                    );
+                                }
+                            }
+                        }
+
+                        #[cfg(any(
+                            not(any(target_arch = "riscv64", target_arch = "aarch64")),
+                            miri
+                        ))]
                         {
                             acc_f32.fill(0.0_f32);
                             let mut c_i32 = [0_i32; TILE_C];
@@ -3084,15 +3191,6 @@ fn execute_gemm_repacked_rows(
                                 let a_sub =
                                     &a_row_tiles[ch_start * TILE_BYTES..ch_end * TILE_BYTES];
                                 let b_sub = Aligned128::slice_as_i8(&b_row_tiles[ch_start..ch_end]);
-                                #[cfg(all(target_arch = "aarch64", not(miri)))]
-                                crate::aarch64_m5::tile_dot_i8mm_8x8x16(
-                                    a_sub,
-                                    b_sub,
-                                    *chunks_per_scale,
-                                    active_m,
-                                    &mut c_i32,
-                                );
-                                #[cfg(any(not(target_arch = "aarch64"), miri))]
                                 tile_dot_scalar_rows(
                                     a_sub,
                                     b_sub,

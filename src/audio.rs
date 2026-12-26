@@ -680,7 +680,49 @@ pub fn conv1d_k3_gelu_f32(
             stride,
         )
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    {
+        let out_len = validate_conv1d_k3_args(
+            out,
+            input,
+            in_channels,
+            in_len,
+            weight,
+            bias,
+            out_channels,
+            stride,
+        )?;
+        if crate::aarch64_m5::conv1d_k3_gelu_accelerate(
+            out,
+            input,
+            in_channels,
+            in_len,
+            weight,
+            bias,
+            out_channels,
+            stride,
+            out_len,
+        ) {
+            return Ok(());
+        }
+        conv1d_k3_gelu_f32_scalar(
+            out,
+            input,
+            in_channels,
+            in_len,
+            weight,
+            bias,
+            out_channels,
+            stride,
+        )
+    }
+    #[cfg(any(
+        not(any(
+            target_arch = "riscv64",
+            all(target_os = "macos", target_arch = "aarch64")
+        )),
+        miri
+    ))]
     {
         conv1d_k3_gelu_f32_scalar(
             out,

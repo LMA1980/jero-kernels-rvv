@@ -895,6 +895,15 @@ pub fn bidirectional_attention_f32(
         }
     }
 
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if window_size.is_none()
+        && crate::aarch64_m5::bidirectional_attention_accelerate(
+            out, q, k, v, seq_len, n_heads, head_dim, scale,
+        )
+    {
+        return Ok(());
+    }
+
     let mut scores = vec![0.0_f32; seq_len];
 
     for i in 0..seq_len {
@@ -1409,6 +1418,23 @@ pub fn deberta_disentangled_attention_f32(
     )?;
 
     let scale = deberta_attention_scale(head_dim)?;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if crate::aarch64_m5::deberta_disentangled_attention_accelerate(
+        out,
+        q_content,
+        k_content,
+        v_content,
+        q_pos,
+        k_pos,
+        rel_pos_buckets,
+        seq_len,
+        n_heads,
+        head_dim,
+        scale,
+    ) {
+        return Ok(());
+    }
+
     let mut scores = vec![0.0_f32; seq_len];
 
     for i in 0..seq_len {

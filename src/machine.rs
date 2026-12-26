@@ -252,6 +252,10 @@ pub(crate) fn check_exact_len(name: &str, actual: usize, expected: usize) -> Res
 }
 
 pub(crate) fn check_all_finite(name: &str, data: &[f32]) -> Result<(), K3Error> {
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if crate::aarch64_m5::is_slice_finite_neon(data) {
+        return Ok(());
+    }
     for (idx, &val) in data.iter().enumerate() {
         if !val.is_finite() {
             return Err(bounds_error(
@@ -473,7 +477,11 @@ pub fn gelu_f32(out: &mut [f32], input: &[f32]) -> Result<(), K3Error> {
             gelu_rvv_raw(out.as_mut_ptr(), input.as_ptr(), len);
         }
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::gelu_f32_neon(&mut out[..len], &input[..len]);
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         for (dst, &x) in out.iter_mut().zip(input.iter()) {
             *dst = gelu_scalar_f32(x);
@@ -516,7 +524,12 @@ pub fn gelu_inplace_f32(values: &mut [f32]) -> Result<(), K3Error> {
             gelu_rvv_raw(ptr, ptr, len);
         }
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let _ = len;
+        crate::aarch64_m5::gelu_inplace_f32_neon(values);
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let _ = len;
         for val in values.iter_mut() {
