@@ -285,11 +285,18 @@ pub fn gelu_scalar_f32(x: f32) -> f32 {
 pub fn geglu_f32(out: &mut [f32], gate: &[f32], up: &[f32]) -> Result<(), K3Error> {
     let len = validate_gated_activation_args("geglu", out, gate, up)?;
 
-    for i in 0..len {
-        out[i] = gelu_scalar_f32(gate[i]) * up[i];
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::geglu_f32_neon(&mut out[..len], &gate[..len], &up[..len]);
+        Ok(())
     }
-
-    Ok(())
+    #[cfg(any(not(target_arch = "aarch64"), miri))]
+    {
+        for i in 0..len {
+            out[i] = gelu_scalar_f32(gate[i]) * up[i];
+        }
+        Ok(())
+    }
 }
 
 /// Applies Gemma 2 logit softcapping in-place: `x = cap * tanh(x / cap)`.

@@ -479,7 +479,11 @@ fn rwkv7_state_row_update(
     {
         rwkv7_state_row_update_rvv(s_row, w_h, b_h, k_h, sa_i, v_i);
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::rwkv7_state_row_update_neon(s_row, w_h, b_h, k_h, sa_i, v_i);
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         for (((s_el, &w_el), &b_el), &k_el) in s_row.iter_mut().zip(w_h).zip(b_h).zip(k_h) {
             let w_clamped = w_el.clamp(0.0_f32, 1.0_f32);
