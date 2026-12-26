@@ -689,7 +689,13 @@ pub fn layernorm_f32(
     {
         layernorm_f32_rvv(out, input, weight, bias, eps)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        let _ = validate_layernorm_args(out, input, weight, bias, eps)?;
+        crate::aarch64_m5::layernorm_f32_neon(out, input, weight, bias, eps);
+        Ok(())
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         layernorm_f32_scalar(out, input, weight, bias, eps)
     }

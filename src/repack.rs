@@ -2898,45 +2898,140 @@ fn execute_gemm_repacked_rows(
             if vlen_sim_bits.is_none() && m >= 2 && sub_n >= 8 && weights.cols >= 16 {
                 let k = weights.cols;
                 let lda = act.k_blocks32 * F32_PER_ALIGNED128;
-                let mut b_contig = vec![0.0_f32; sub_n * k];
-                for (local_n, r_n) in row_range.clone().enumerate() {
-                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
-                    let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..k];
-                    // SAFETY: `u16` slice reinterpreted as little-endian bytes for NEON dequantizer.
-                    let w_bytes =
-                        unsafe { core::slice::from_raw_parts(w_u16.as_ptr().cast::<u8>(), k * 2) };
-                    let dst_row = &mut b_contig[local_n * k..(local_n + 1) * k];
-                    if *is_bf16 {
-                        crate::aarch64_m5::dequantize_bf16_row_neon(w_bytes, dst_row);
-                    } else {
-                        crate::aarch64_m5::dequantize_f16_row_neon(w_bytes, dst_row);
-                    }
+                let _blas_guard = crate::aarch64_m5::SingleThreadedBlasGuard::enter();
+                thread_local! {
+                    static TLS_HALF_PANEL: std::cell::RefCell<Vec<f32>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
                 }
-                // SAFETY: `act.f32_rows` and NEON-dequantized `b_contig` are finite.
-                if unsafe {
-                    crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
-                        m,
-                        sub_n,
-                        k,
-                        act.f32_row(0).as_ptr(),
-                        lda,
-                        b_contig.as_ptr(),
-                        k,
-                        out.as_mut_ptr(),
-                        sub_n,
-                    )
-                } {
+                let mut run_panels = |b_contig: &mut Vec<f32>| -> bool {
+                    let max_panel = 256_usize.min(sub_n);
+                    b_contig.resize(max_panel * k, 0.0_f32);
+                    let mut off = 0_usize;
+                    while off < sub_n {
+                        let rem = sub_n - off;
+                        let p_n = if rem > max_panel && rem - max_panel < 8 {
+                            max_panel - 8
+                        } else {
+                            rem.min(max_panel)
+                        };
+                        if p_n < 8 {
+                            for r_m in 0..m {
+                                let x_row = act.f32_row(r_m);
+                                let out_row = &mut out[r_m * sub_n..(r_m + 1) * sub_n];
+                                for local in 0..p_n {
+                                    let r_n = row_range.start + off + local;
+                                    let w_blocks =
+                                        &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                                    let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..k];
+                                    // SAFETY: `u16` reinterpreted as little-endian bytes.
+                                    let w_bytes = unsafe {
+                                        core::slice::from_raw_parts(
+                                            w_u16.as_ptr().cast::<u8>(),
+                                            k * 2,
+                                        )
+                                    };
+                                    out_row[off + local] = if *is_bf16 {
+                                        crate::aarch64_m5::dot_bf16_row_neon(w_bytes, x_row)
+                                    } else {
+                                        crate::aarch64_m5::dot_f16_row_neon(w_bytes, x_row)
+                                    };
+                                }
+                            }
+                        } else {
+                            for local_n in 0..p_n {
+                                let r_n = row_range.start + off + local_n;
+                                let w_blocks =
+                                    &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                                let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..k];
+                                // SAFETY: `u16` reinterpreted as little-endian bytes.
+                                let w_bytes = unsafe {
+                                    core::slice::from_raw_parts(w_u16.as_ptr().cast::<u8>(), k * 2)
+                                };
+                                let dst_row = &mut b_contig[local_n * k..(local_n + 1) * k];
+                                if *is_bf16 {
+                                    crate::aarch64_m5::dequantize_bf16_row_neon(w_bytes, dst_row);
+                                } else {
+                                    crate::aarch64_m5::dequantize_f16_row_neon(w_bytes, dst_row);
+                                }
+                            }
+                            // SAFETY: `act.f32_rows` and NEON-dequantized `b_contig` are finite.
+                            if !unsafe {
+                                crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                                    m,
+                                    p_n,
+                                    k,
+                                    act.f32_row(0).as_ptr(),
+                                    lda,
+                                    b_contig.as_ptr(),
+                                    k,
+                                    out.as_mut_ptr().add(off),
+                                    sub_n,
+                                )
+                            } {
+                                return false;
+                            }
+                        }
+                        off += p_n;
+                    }
+                    true
+                };
+                let ran = TLS_HALF_PANEL
+                    .try_with(|c| c.try_borrow_mut().ok().map(|mut b| run_panels(&mut b)))
+                    .ok()
+                    .flatten();
+                if ran == Some(true) {
                     return Ok(());
+                }
+                if ran.is_none() {
+                    let mut local = Vec::new();
+                    if run_panels(&mut local) {
+                        return Ok(());
+                    }
                 }
             }
             for r_m in 0..m {
                 let x_row = act.f32_row(r_m);
                 let out_row = &mut out[r_m * sub_n..(r_m + 1) * sub_n];
-                for (local_n, r_n) in row_range.clone().enumerate() {
-                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
-                    let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..weights.cols];
-                    #[cfg(all(target_arch = "aarch64", not(miri)))]
-                    if vlen_sim_bits.is_none() {
+                #[cfg(all(target_arch = "aarch64", not(miri)))]
+                if vlen_sim_bits.is_none() {
+                    let mut local_n = 0_usize;
+                    while local_n + 4 <= sub_n {
+                        let r0 = row_range.start + local_n;
+                        let slice_bytes = |r_n: usize| -> &[u8] {
+                            let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                            let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..weights.cols];
+                            // SAFETY: `u16` slice reinterpreted as little-endian bytes on aarch64.
+                            unsafe {
+                                core::slice::from_raw_parts(
+                                    w_u16.as_ptr().cast::<u8>(),
+                                    weights.cols * 2,
+                                )
+                            }
+                        };
+                        let dots = if *is_bf16 {
+                            crate::aarch64_m5::dot_bf16_4row_neon(
+                                slice_bytes(r0),
+                                slice_bytes(r0 + 1),
+                                slice_bytes(r0 + 2),
+                                slice_bytes(r0 + 3),
+                                x_row,
+                            )
+                        } else {
+                            crate::aarch64_m5::dot_f16_4row_neon(
+                                slice_bytes(r0),
+                                slice_bytes(r0 + 1),
+                                slice_bytes(r0 + 2),
+                                slice_bytes(r0 + 3),
+                                x_row,
+                            )
+                        };
+                        out_row[local_n..local_n + 4].copy_from_slice(&dots);
+                        local_n += 4;
+                    }
+                    while local_n < sub_n {
+                        let r_n = row_range.start + local_n;
+                        let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                        let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..weights.cols];
                         // SAFETY: `u16` slice reinterpreted as little-endian bytes on aarch64.
                         let w_bytes = unsafe {
                             core::slice::from_raw_parts(
@@ -2949,8 +3044,13 @@ fn execute_gemm_repacked_rows(
                         } else {
                             crate::aarch64_m5::dot_f16_row_neon(w_bytes, x_row)
                         };
-                        continue;
+                        local_n += 1;
                     }
+                    continue;
+                }
+                for (local_n, r_n) in row_range.clone().enumerate() {
+                    let w_blocks = &data[r_n * blocks_per_row..(r_n + 1) * blocks_per_row];
+                    let w_u16 = &Aligned128::slice_as_u16(w_blocks)[..weights.cols];
                     out_row[local_n] =
                         eval_half_row_dot(w_u16, x_row, weights.cols, *is_bf16, vlen_sim_bits);
                 }
@@ -4300,12 +4400,128 @@ pub fn gemv_repacked_f32(
 /// # Errors
 ///
 /// Returns [`K3Error::TensorBoundsError`] on dimension or range mismatch.
+#[allow(clippy::too_many_lines)]
 pub fn gemv_repacked_f32_rows(
     out: &mut [f32],
     weights: &RepackedWeight,
     input: &[f32],
     row_range: Range<usize>,
 ) -> Result<(), K3Error> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if input.len() == weights.cols()
+        && out.len() == row_range.len()
+        && row_range.start == 0
+        && row_range.end == weights.rows()
+        && matches!(
+            weights.storage,
+            RepackedStorage::DenseF32 { .. } | RepackedStorage::DenseHalf { .. }
+        )
+    {
+        let rows = weights.rows();
+        let cols = weights.cols();
+        if rows >= 64 && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1
+        {
+            let threads = rayon::current_num_threads().max(1);
+            let chunk_rows = rows
+                .div_ceil(threads * 6)
+                .clamp(16, 128)
+                .next_multiple_of(4);
+            let num_tiles = rows.div_ceil(chunk_rows);
+            let out_addr = out.as_mut_ptr() as usize;
+            let eval_slice = |out_chunk: &mut [f32], r_start: usize| match &weights.storage {
+                RepackedStorage::DenseF32 {
+                    blocks_per_row,
+                    data,
+                } => {
+                    let mut i = 0_usize;
+                    while i + 4 <= out_chunk.len() {
+                        let r0 = r_start + i;
+                        let r_slice = |r: usize| {
+                            &Aligned128::slice_as_f32(
+                                &data[r * blocks_per_row..(r + 1) * blocks_per_row],
+                            )[..cols]
+                        };
+                        let dots = crate::aarch64_m5::dot_f32_4row_neon(
+                            r_slice(r0),
+                            r_slice(r0 + 1),
+                            r_slice(r0 + 2),
+                            r_slice(r0 + 3),
+                            input,
+                        );
+                        out_chunk[i..i + 4].copy_from_slice(&dots);
+                        i += 4;
+                    }
+                    while i < out_chunk.len() {
+                        let r = r_start + i;
+                        let w_row = &Aligned128::slice_as_f32(
+                            &data[r * blocks_per_row..(r + 1) * blocks_per_row],
+                        )[..cols];
+                        out_chunk[i] = crate::aarch64_m5::dot_product_f32_neon(w_row, input);
+                        i += 1;
+                    }
+                }
+                RepackedStorage::DenseHalf {
+                    is_bf16,
+                    blocks_per_row,
+                    data,
+                } => {
+                    let r_bytes = |r: usize| -> &[u8] {
+                        let w_u16 = &Aligned128::slice_as_u16(
+                            &data[r * blocks_per_row..(r + 1) * blocks_per_row],
+                        )[..cols];
+                        // SAFETY: `u16` reinterpreted as little-endian bytes on aarch64.
+                        unsafe {
+                            core::slice::from_raw_parts(w_u16.as_ptr().cast::<u8>(), cols * 2)
+                        }
+                    };
+                    let mut i = 0_usize;
+                    while i + 4 <= out_chunk.len() {
+                        let r0 = r_start + i;
+                        let dots = if *is_bf16 {
+                            crate::aarch64_m5::dot_bf16_4row_neon(
+                                r_bytes(r0),
+                                r_bytes(r0 + 1),
+                                r_bytes(r0 + 2),
+                                r_bytes(r0 + 3),
+                                input,
+                            )
+                        } else {
+                            crate::aarch64_m5::dot_f16_4row_neon(
+                                r_bytes(r0),
+                                r_bytes(r0 + 1),
+                                r_bytes(r0 + 2),
+                                r_bytes(r0 + 3),
+                                input,
+                            )
+                        };
+                        out_chunk[i..i + 4].copy_from_slice(&dots);
+                        i += 4;
+                    }
+                    while i < out_chunk.len() {
+                        let b = r_bytes(r_start + i);
+                        out_chunk[i] = if *is_bf16 {
+                            crate::aarch64_m5::dot_bf16_row_neon(b, input)
+                        } else {
+                            crate::aarch64_m5::dot_f16_row_neon(b, input)
+                        };
+                        i += 1;
+                    }
+                }
+                RepackedStorage::BlockScaledI8 { .. } => unreachable!(),
+            };
+            if crate::aarch64_m5::try_spin_parallel_tiles(threads, num_tiles, &|tile| {
+                let r_start = tile * chunk_rows;
+                let chunk_len = (rows - r_start).min(chunk_rows);
+                // SAFETY: Dynamic tiles partition `out[..rows]` strictly disjointly.
+                let out_chunk = unsafe {
+                    core::slice::from_raw_parts_mut((out_addr as *mut f32).add(r_start), chunk_len)
+                };
+                eval_slice(out_chunk, r_start);
+            }) {
+                return Ok(());
+            }
+        }
+    }
     let act = QuantizedActQ8::quantize_row(input)?;
     gemv_repacked_rows(out, weights, &act, row_range)
 }
@@ -4329,6 +4545,7 @@ pub fn gemm_repacked_f32(
 /// # Errors
 ///
 /// Returns [`K3Error::TensorBoundsError`] on dimension or range mismatch.
+#[allow(clippy::too_many_lines)]
 pub fn gemm_repacked_f32_rows(
     out: &mut [f32],
     weights: &RepackedWeight,
@@ -4348,6 +4565,150 @@ pub fn gemm_repacked_f32_rows(
                 weights.cols()
             ),
         });
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if m >= 2
+        && out.len() == m.saturating_mul(row_range.len())
+        && row_range.start == 0
+        && row_range.end == weights.rows()
+        && weights.cols() >= 16
+        && crate::aarch64_m5::is_slice_finite_neon(input)
+        && matches!(
+            weights.storage,
+            RepackedStorage::DenseF32 { .. } | RepackedStorage::DenseHalf { .. }
+        )
+    {
+        let n = weights.rows();
+        let k = weights.cols();
+        if n >= 8 {
+            match &weights.storage {
+                RepackedStorage::DenseF32 {
+                    blocks_per_row,
+                    data,
+                } => {
+                    let ldb = blocks_per_row * F32_PER_ALIGNED128;
+                    // SAFETY: `input` and `DenseF32` are verified/clamped finite with valid strides.
+                    if unsafe {
+                        crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                            m,
+                            n,
+                            k,
+                            input.as_ptr(),
+                            k,
+                            Aligned128::slice_as_f32(data).as_ptr(),
+                            ldb,
+                            out.as_mut_ptr(),
+                            n,
+                        )
+                    } {
+                        return Ok(());
+                    }
+                }
+                RepackedStorage::DenseHalf {
+                    is_bf16,
+                    blocks_per_row,
+                    data,
+                } => {
+                    let threads = rayon::current_num_threads().max(1);
+                    let chunk_n = n.div_ceil(threads * 4).clamp(32, 256).next_multiple_of(8);
+                    let n_chunks = n.div_ceil(chunk_n);
+                    let out_addr = out.as_mut_ptr() as usize;
+                    let run_chunk = |c_idx: usize| {
+                        let n_start = c_idx * chunk_n;
+                        let cn = (n - n_start).min(chunk_n);
+                        let _guard = (threads > 1 && n_chunks > 1)
+                            .then(crate::aarch64_m5::SingleThreadedBlasGuard::enter);
+                        thread_local! {
+                            static TLS_DH_PANEL: std::cell::RefCell<Vec<f32>> =
+                                const { std::cell::RefCell::new(Vec::new()) };
+                        }
+                        let eval = |buf: &mut Vec<f32>| {
+                            let max_p = 256_usize.min(cn);
+                            buf.resize(max_p * k, 0.0_f32);
+                            let mut off = 0_usize;
+                            while off < cn {
+                                let rem = cn - off;
+                                let p_n = if rem > max_p && rem - max_p < 8 {
+                                    max_p - 8
+                                } else {
+                                    rem.min(max_p)
+                                };
+                                for local in 0..p_n {
+                                    let r = n_start + off + local;
+                                    let w_u16 = &Aligned128::slice_as_u16(
+                                        &data[r * blocks_per_row..(r + 1) * blocks_per_row],
+                                    )[..k];
+                                    // SAFETY: `u16` reinterpreted as little-endian bytes.
+                                    let w_bytes = unsafe {
+                                        core::slice::from_raw_parts(
+                                            w_u16.as_ptr().cast::<u8>(),
+                                            k * 2,
+                                        )
+                                    };
+                                    let dst = &mut buf[local * k..(local + 1) * k];
+                                    if *is_bf16 {
+                                        crate::aarch64_m5::dequantize_bf16_row_neon(w_bytes, dst);
+                                    } else {
+                                        crate::aarch64_m5::dequantize_f16_row_neon(w_bytes, dst);
+                                    }
+                                }
+                                if p_n < 8 {
+                                    for tok in 0..m {
+                                        let xr = &input[tok * k..(tok + 1) * k];
+                                        for local in 0..p_n {
+                                            let val = crate::aarch64_m5::dot_product_f32_neon(
+                                                &buf[local * k..(local + 1) * k],
+                                                xr,
+                                            );
+                                            // SAFETY: Disjoint column owned by this chunk.
+                                            unsafe {
+                                                *(out_addr as *mut f32)
+                                                    .add(tok * n + n_start + off + local) = val;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // SAFETY: `input` and `buf` are finite and columns disjoint.
+                                    unsafe {
+                                        let _ =
+                                            crate::aarch64_m5::sgemm_nt_accelerate_prevalidated_ldc(
+                                                m,
+                                                p_n,
+                                                k,
+                                                input.as_ptr(),
+                                                k,
+                                                buf.as_ptr(),
+                                                k,
+                                                (out_addr as *mut f32).add(n_start + off),
+                                                n,
+                                            );
+                                    }
+                                }
+                                off += p_n;
+                            }
+                        };
+                        if let Ok(Some(())) = TLS_DH_PANEL
+                            .try_with(|c| c.try_borrow_mut().ok().map(|mut b| eval(&mut b)))
+                        {
+                            return;
+                        }
+                        let mut local = Vec::new();
+                        eval(&mut local);
+                    };
+                    if threads > 1
+                        && n_chunks > 1
+                        && crate::aarch64_m5::try_spin_parallel_tiles(threads, n_chunks, &run_chunk)
+                    {
+                        return Ok(());
+                    }
+                    for c_idx in 0..n_chunks {
+                        run_chunk(c_idx);
+                    }
+                    return Ok(());
+                }
+                RepackedStorage::BlockScaledI8 { .. } => unreachable!(),
+            }
+        }
     }
     let act = QuantizedActQ8::quantize(input, m, weights.cols())?;
     gemm_repacked_rows(out, weights, &act, row_range)

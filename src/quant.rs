@@ -1135,7 +1135,7 @@ pub fn vec_dot_q6_k_rvv(
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
 #[allow(clippy::too_many_arguments)]
-fn vec_dot_q8_0_chunked_aarch64<F4, F1>(
+fn vec_dot_q8_0_chunked_4row_aarch64<F4, F1>(
     output: &mut [f32],
     raw_bytes: &[u8],
     rows: usize,
@@ -1148,9 +1148,10 @@ fn vec_dot_q8_0_chunked_aarch64<F4, F1>(
     F4: Fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8_0]) -> [f32; 4] + Sync,
     F1: Fn(&[u8], &[BlockQ8_0]) -> f32 + Sync,
 {
-    const MAX_CHUNK_BLKS: usize = 64;
+    const MAX_CHUNK_BLKS: usize = 512;
     let total_blks = cols / Q8_0_BLOCK_ELEMENTS;
     let stride = total_blks * block_bytes;
+    #[allow(clippy::large_stack_arrays)]
     let mut x_buf = [BlockQ8_0::ZERO; MAX_CHUNK_BLKS];
     let mut blk_start = 0_usize;
     while blk_start < total_blks {
@@ -1203,8 +1204,49 @@ fn vec_dot_q8_0_chunked_aarch64<F4, F1>(
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q8_0_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) = validate_q8_0_dimensions(output.len(), weights, input.len())?;
+    vec_dot_q8_0_chunked_4row_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q8_0_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q8_0_q8_0_4row_aarch64,
+        crate::aarch64_m5::dot_q8_0_q8_0_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
+pub(crate) fn vec_dot_q4_0_aarch64(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+) -> Result<(), K3Error> {
+    let (rows, cols) =
+        validate_quant_matvec_dimensions(QuantType::Q4_0, output.len(), weights, input.len())?;
+    vec_dot_q8_0_chunked_4row_aarch64(
+        output,
+        weights.as_bytes(),
+        rows,
+        cols,
+        input,
+        Q4_0_BLOCK_BYTES,
+        crate::aarch64_m5::dot_q4_0_q8_0_4row_aarch64,
+        crate::aarch64_m5::dot_q4_0_q8_0_row_aarch64,
+    );
+    Ok(())
+}
+
+#[cfg(all(target_arch = "aarch64", not(miri)))]
 #[allow(clippy::too_many_arguments)]
-fn vec_dot_q8_k_chunked_aarch64<F4, F1>(
+fn vec_dot_q8_k_chunked_4row_aarch64<F4, F1>(
     output: &mut [f32],
     raw_bytes: &[u8],
     rows: usize,
@@ -1217,9 +1259,10 @@ fn vec_dot_q8_k_chunked_aarch64<F4, F1>(
     F4: Fn(&[u8], &[u8], &[u8], &[u8], &[BlockQ8K]) -> [f32; 4] + Sync,
     F1: Fn(&[u8], &[BlockQ8K]) -> f32 + Sync,
 {
-    const MAX_CHUNK_BLKS: usize = 8;
+    const MAX_CHUNK_BLKS: usize = 64;
     let total_blks = cols / Q8_K_BLOCK_ELEMENTS;
     let stride = total_blks * block_bytes;
+    #[allow(clippy::large_stack_arrays)]
     let mut x_buf = [BlockQ8K::ZERO; MAX_CHUNK_BLKS];
     let mut blk_start = 0_usize;
     while blk_start < total_blks {
@@ -1272,54 +1315,13 @@ fn vec_dot_q8_k_chunked_aarch64<F4, F1>(
 }
 
 #[cfg(all(target_arch = "aarch64", not(miri)))]
-pub(crate) fn vec_dot_q8_0_aarch64(
-    output: &mut [f32],
-    weights: &TensorView<'_>,
-    input: &[f32],
-) -> Result<(), K3Error> {
-    let (rows, cols) = validate_q8_0_dimensions(output.len(), weights, input.len())?;
-    vec_dot_q8_0_chunked_aarch64(
-        output,
-        weights.as_bytes(),
-        rows,
-        cols,
-        input,
-        Q8_0_BLOCK_BYTES,
-        crate::aarch64_m5::dot_q8_0_q8_0_4row_aarch64,
-        crate::aarch64_m5::dot_q8_0_q8_0_row_aarch64,
-    );
-    Ok(())
-}
-
-#[cfg(all(target_arch = "aarch64", not(miri)))]
-pub(crate) fn vec_dot_q4_0_aarch64(
-    output: &mut [f32],
-    weights: &TensorView<'_>,
-    input: &[f32],
-) -> Result<(), K3Error> {
-    let (rows, cols) =
-        validate_quant_matvec_dimensions(QuantType::Q4_0, output.len(), weights, input.len())?;
-    vec_dot_q8_0_chunked_aarch64(
-        output,
-        weights.as_bytes(),
-        rows,
-        cols,
-        input,
-        Q4_0_BLOCK_BYTES,
-        crate::aarch64_m5::dot_q4_0_q8_0_4row_aarch64,
-        crate::aarch64_m5::dot_q4_0_q8_0_row_aarch64,
-    );
-    Ok(())
-}
-
-#[cfg(all(target_arch = "aarch64", not(miri)))]
 pub(crate) fn vec_dot_q4_k_m_aarch64(
     output: &mut [f32],
     weights: &TensorView<'_>,
     input: &[f32],
 ) -> Result<(), K3Error> {
     let (rows, cols) = crate::validate_q4_k_m_dimensions(output.len(), weights, input.len())?;
-    vec_dot_q8_k_chunked_aarch64(
+    vec_dot_q8_k_chunked_4row_aarch64(
         output,
         weights.as_bytes(),
         rows,
@@ -1339,7 +1341,7 @@ pub(crate) fn vec_dot_q5_k_aarch64(
     input: &[f32],
 ) -> Result<(), K3Error> {
     let (rows, cols) = validate_q5_k_dimensions(output.len(), weights, input.len())?;
-    vec_dot_q8_k_chunked_aarch64(
+    vec_dot_q8_k_chunked_4row_aarch64(
         output,
         weights.as_bytes(),
         rows,
@@ -1359,7 +1361,7 @@ pub(crate) fn vec_dot_q6_k_aarch64(
     input: &[f32],
 ) -> Result<(), K3Error> {
     let (rows, cols) = validate_q6_k_dimensions(output.len(), weights, input.len())?;
-    vec_dot_q8_k_chunked_aarch64(
+    vec_dot_q8_k_chunked_4row_aarch64(
         output,
         weights.as_bytes(),
         rows,
@@ -2527,16 +2529,54 @@ fn run_parallel_4row_raw(
 ) {
     #[cfg(not(miri))]
     const PARALLEL_MIN_ROWS: usize = 64;
-    #[cfg(not(miri))]
+    #[cfg(all(not(miri), not(target_arch = "aarch64")))]
     const PARALLEL_CHUNK_ROWS: usize = 64;
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if let Some((workers, chunk_rows)) = macos_gemv_workers_and_chunk(rows, stride_bytes, 4) {
+        let num_tiles = rows.div_ceil(chunk_rows);
+        let out_addr = output.as_mut_ptr() as usize;
+        let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(workers, num_tiles, &|tile| {
+            let row_start = tile * chunk_rows;
+            let chunk_len = (rows - row_start).min(chunk_rows);
+            let byte_start = row_start * stride_bytes;
+            let byte_end = (row_start + chunk_len) * stride_bytes;
+            // SAFETY: Dynamic tile indices are strictly disjoint within `output[..rows]`.
+            let out_chunk = unsafe {
+                core::slice::from_raw_parts_mut((out_addr as *mut f32).add(row_start), chunk_len)
+            };
+            eval_chunk(out_chunk, &raw_bytes[byte_start..byte_end]);
+        });
+        if dispatched {
+            return;
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if rows.saturating_mul(stride_bytes) < 131_072 {
+        return eval_chunk(&mut output[..rows], &raw_bytes[..rows * stride_bytes]);
+    }
 
     #[cfg(not(miri))]
     if rows >= PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+        #[cfg(target_arch = "aarch64")]
+        let chunk_rows = {
+            const AARCH64_MIN_PAR_BYTES: usize = 16_384;
+            let total_bytes = rows.saturating_mul(stride_bytes);
+            if total_bytes < AARCH64_MIN_PAR_BYTES {
+                return eval_chunk(&mut output[..rows], &raw_bytes[..rows * stride_bytes]);
+            }
+            let threads = rayon::current_num_threads().max(1);
+            rows.div_ceil(threads * 6)
+                .clamp(16, 128)
+                .next_multiple_of(4)
+        };
+        #[cfg(not(target_arch = "aarch64"))]
+        let chunk_rows = PARALLEL_CHUNK_ROWS;
         output[..rows]
-            .par_chunks_mut(PARALLEL_CHUNK_ROWS)
+            .par_chunks_mut(chunk_rows)
             .enumerate()
             .for_each(|(chunk_idx, out_chunk)| {
-                let row_start = chunk_idx * PARALLEL_CHUNK_ROWS;
+                let row_start = chunk_idx * chunk_rows;
                 let byte_start = row_start * stride_bytes;
                 let byte_end = (row_start + out_chunk.len()) * stride_bytes;
                 eval_chunk(out_chunk, &raw_bytes[byte_start..byte_end]);
@@ -2815,6 +2855,201 @@ pub fn vec_dot_bf16(
     {
         vec_dot_bf16_scalar(output, weights, input)
     }
+}
+
+/// Evaluates up to 4 `BF16` GEMV projections with distinct `f32` activation vectors sharing one
+/// macOS spin-team barrier (e.g. `RWKV-7` Stage-1 `w1`/`a1`/`g1` `LoRA` projections).
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if slice dimensions or byte lengths mismatch.
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+pub fn gemv_multi_input_bf16_group(
+    specs: &mut [(&mut [f32], &[u8], usize, &[f32])],
+    cols: usize,
+) -> Result<(), K3Error> {
+    let stride_bytes = cols.saturating_mul(2);
+    let mut total_rows = 0_usize;
+    for (out, raw, rows, input) in specs.iter() {
+        let need = rows.saturating_mul(stride_bytes);
+        if cols == 0 || input.len() != cols || out.len() != *rows || raw.len() < need {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "gemv_multi_input_bf16_group".to_owned(),
+                offset: 0,
+                byte_len: raw.len(),
+                buffer_len: need,
+                reason: format!(
+                    "bf16 group spec mismatch: cols={cols}, input={}, out={}, rows={rows}, raw_len={}, need={need}",
+                    input.len(),
+                    out.len(),
+                    raw.len()
+                ),
+            });
+        }
+        total_rows = total_rows.saturating_add(*rows);
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    if crate::aarch64_m5::probe_aarch64_capabilities().bf16 && cols >= 32 && specs.len() <= 4 {
+        let n_specs = specs.len();
+        #[allow(clippy::type_complexity)]
+        let eval_group =
+            |x_ptrs: &[(usize, usize); 4], specs: &mut [(&mut [f32], &[u8], usize, &[f32])]| {
+                #[cfg(target_os = "macos")]
+                if let Some((workers, chunk_rows)) =
+                    macos_gemv_workers_and_chunk(total_rows, stride_bytes, 4)
+                {
+                    let mut table = [(
+                        0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize,
+                    ); 4];
+                    let mut tile_cursor = 0_usize;
+                    for (i, (out, raw, rows, _)) in specs.iter_mut().enumerate() {
+                        let n_tiles = (*rows).div_ceil(chunk_rows);
+                        table[i] = (
+                            out.as_mut_ptr() as usize,
+                            raw.as_ptr() as usize,
+                            *rows,
+                            tile_cursor,
+                            n_tiles,
+                            x_ptrs[i].0,
+                            x_ptrs[i].1,
+                        );
+                        tile_cursor += n_tiles;
+                    }
+                    let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(
+                        workers,
+                        tile_cursor,
+                        &|global_tile| {
+                            for &(out_addr, raw_addr, rows, t_start, t_count, x_addr, x_len) in
+                                &table[..n_specs]
+                            {
+                                if global_tile >= t_start && global_tile < t_start + t_count {
+                                    let local_tile = global_tile - t_start;
+                                    let row_start = local_tile * chunk_rows;
+                                    let chunk_len = (rows - row_start).min(chunk_rows);
+                                    let byte_start = row_start * stride_bytes;
+                                    let byte_len = chunk_len * stride_bytes;
+                                    // SAFETY: Disjoint output tiles, readable weight/input slices.
+                                    let (out_chunk, raw_chunk, x_bf16) = unsafe {
+                                        (
+                                            core::slice::from_raw_parts_mut(
+                                                (out_addr as *mut f32).add(row_start),
+                                                chunk_len,
+                                            ),
+                                            core::slice::from_raw_parts(
+                                                (raw_addr as *const u8).add(byte_start),
+                                                byte_len,
+                                            ),
+                                            core::slice::from_raw_parts(
+                                                x_addr as *const u16,
+                                                x_len,
+                                            ),
+                                        )
+                                    };
+                                    let rows4 = (chunk_len / 4) * 4;
+                                    let mut r = 0_usize;
+                                    while r < rows4 {
+                                        let o0 = r * stride_bytes;
+                                        let vals = crate::aarch64_m5::dot_bf16_4row_preconverted(
+                                            &raw_chunk[o0..o0 + stride_bytes],
+                                            &raw_chunk[o0 + stride_bytes..o0 + 2 * stride_bytes],
+                                            &raw_chunk
+                                                [o0 + 2 * stride_bytes..o0 + 3 * stride_bytes],
+                                            &raw_chunk
+                                                [o0 + 3 * stride_bytes..o0 + 4 * stride_bytes],
+                                            x_bf16,
+                                        );
+                                        out_chunk[r..r + 4].copy_from_slice(&vals);
+                                        r += 4;
+                                    }
+                                    while r < chunk_len {
+                                        let off = r * stride_bytes;
+                                        out_chunk[r] = crate::aarch64_m5::dot_bf16_row_preconverted(
+                                            &raw_chunk[off..off + stride_bytes],
+                                            x_bf16,
+                                        );
+                                        r += 1;
+                                    }
+                                    break;
+                                }
+                            }
+                        },
+                    );
+                    if dispatched {
+                        return;
+                    }
+                }
+                for (i, (out, raw, rows, _)) in specs.iter_mut().enumerate() {
+                    if *rows == 0 {
+                        continue;
+                    }
+                    // SAFETY: `x_ptrs[i]` points to the live pre-converted `x_bf16` slice.
+                    let x_bf16 = unsafe {
+                        core::slice::from_raw_parts(x_ptrs[i].0 as *const u16, x_ptrs[i].1)
+                    };
+                    let rows4 = (*rows / 4) * 4;
+                    let mut r = 0_usize;
+                    while r < rows4 {
+                        let o0 = r * stride_bytes;
+                        let vals = crate::aarch64_m5::dot_bf16_4row_preconverted(
+                            &raw[o0..o0 + stride_bytes],
+                            &raw[o0 + stride_bytes..o0 + 2 * stride_bytes],
+                            &raw[o0 + 2 * stride_bytes..o0 + 3 * stride_bytes],
+                            &raw[o0 + 3 * stride_bytes..o0 + 4 * stride_bytes],
+                            x_bf16,
+                        );
+                        out[r..r + 4].copy_from_slice(&vals);
+                        r += 4;
+                    }
+                    while r < *rows {
+                        let off = r * stride_bytes;
+                        out[r] = crate::aarch64_m5::dot_bf16_row_preconverted(
+                            &raw[off..off + stride_bytes],
+                            x_bf16,
+                        );
+                        r += 1;
+                    }
+                }
+            };
+        if cols <= 4096 {
+            let mut x_stack = vec![[0_u16; 4096]; 4];
+            let mut x_ptrs = [(0_usize, 0_usize); 4];
+            for (i, (_, _, _, input)) in specs.iter().enumerate() {
+                crate::aarch64_m5::f32_to_bf16_bits_row(input, &mut x_stack[i][..cols]);
+                x_ptrs[i] = (x_stack[i].as_ptr() as usize, cols);
+            }
+            eval_group(&x_ptrs, specs);
+        } else {
+            let mut x_vecs = Vec::with_capacity(n_specs);
+            let mut x_ptrs = [(0_usize, 0_usize); 4];
+            for (i, (_, _, _, input)) in specs.iter().enumerate() {
+                let mut buf = vec![0_u16; cols];
+                crate::aarch64_m5::f32_to_bf16_bits_row(input, &mut buf);
+                x_ptrs[i] = (buf.as_ptr() as usize, cols);
+                x_vecs.push(buf);
+            }
+            eval_group(&x_ptrs, specs);
+            drop(x_vecs);
+        }
+        return Ok(());
+    }
+    for (out, raw, rows, input) in specs.iter_mut() {
+        if *rows == 0 {
+            continue;
+        }
+        let shape = [cols, *rows];
+        let view = TensorView::from_bytes(
+            "bf16_group",
+            QuantType::BF16,
+            &shape,
+            0,
+            &raw[..(*rows) * stride_bytes],
+        )?;
+        vec_dot_bf16(out, &view, input)?;
+    }
+    Ok(())
 }
 
 fn validate_token_row_geometry(
@@ -3946,7 +4181,7 @@ where
                 })?;
             return Ok(());
         }
-        if m * n >= min_mn_for_parallel {
+        if m * n >= min_mn_for_parallel.max(16_384) {
             let n_chunks = n.div_ceil(GEMM_PARALLEL_N_CHUNK);
             let chunks: Vec<Vec<f32>> = (0..n_chunks)
                 .into_par_iter()

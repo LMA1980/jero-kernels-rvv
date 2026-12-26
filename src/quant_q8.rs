@@ -8,6 +8,7 @@ use jero_core::{
 #[cfg(not(miri))]
 use rayon::prelude::*;
 
+#[cfg(any(not(target_arch = "aarch64"), miri))]
 use crate::f16_to_f32_finite;
 #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 use crate::ime::unpack_tq2_0_block_i8;
@@ -923,7 +924,7 @@ fn dot_q4_0_q8_0_block_scalar(w_blk: &[u8], x_blk: &BlockQ8_0) -> f32 {
     i32_to_f32(sumi) * (dw * x_blk.d)
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q5_0_q8_0_block_scalar(w_blk: &[u8], x_blk: &BlockQ8_0) -> f32 {
     let dw = f16_to_f32_finite(u16::from_le_bytes([w_blk[0], w_blk[1]]));
@@ -1747,7 +1748,11 @@ pub(crate) fn dot_q5_0_q8_0_row(w_blocks: &[u8], x_blocks: &[BlockQ8_0]) -> f32 
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q5_0_q8_0_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         w_blocks
             .chunks_exact(Q5_0_BLOCK_BYTES)
@@ -1924,7 +1929,11 @@ pub(crate) fn dot_q5_0_q8_0_4row(
         }
         acc
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q5_0_q8_0_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         let mut acc = [0.0_f32; 4];
         for (idx, xb) in x_blocks.iter().enumerate() {
@@ -2456,6 +2465,899 @@ fn run_4row_chunked_gemv<X, F4, F1>(
     );
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+#[inline]
+pub(crate) fn macos_gemv_workers_and_chunk(
+    rows: usize,
+    stride_bytes: usize,
+    row_align: usize,
+) -> Option<(usize, usize)> {
+    let total_bytes = rows.saturating_mul(stride_bytes);
+    if rows < 64 || total_bytes < 65_536 || rayon::current_thread_index().is_none() {
+        return None;
+    }
+    let threads = rayon::current_num_threads();
+    if threads <= 1 {
+        return None;
+    }
+    let eff_align = if rows >= 128 {
+        row_align.max(32)
+    } else {
+        row_align.max(16)
+    };
+    let max_useful = rows.div_ceil(eff_align);
+    if max_useful <= 1 {
+        return None;
+    }
+    let workers = if total_bytes < 524_288 {
+        threads.min(5).min(max_useful)
+    } else if total_bytes < 1_048_576 {
+        threads.min(8).min(max_useful)
+    } else {
+        threads.min(max_useful)
+    };
+    if workers <= 1 {
+        return None;
+    }
+    let target_rows_by_bytes = (98_304 / stride_bytes.max(1)).clamp(eff_align, 128);
+    let max_tile = target_rows_by_bytes
+        .max(rows.div_ceil(workers * 8))
+        .min(192)
+        .max(eff_align);
+    let chunk_rows = rows
+        .div_ceil(workers * 6)
+        .clamp(eff_align, max_tile)
+        .next_multiple_of(eff_align);
+    Some((workers, chunk_rows))
+}
+
+/// Evaluates up to multiple `Q4_0`/`Q8_0`/`Q5_0` GEMV projections sharing one pre-quantized
+/// [`BlockQ8_0`] activation vector across a single macOS spin-team barrier with zero weight copy.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] for unsupported `quant` or [`K3Error::TensorBoundsError`]
+/// on slice length mismatches.
+#[allow(clippy::too_many_lines)]
+pub fn gemv_prequant_group_q8_0(
+    specs: &mut [(&mut [f32], &[u8], usize)],
+    quant: QuantType,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let blk_bytes = match quant {
+        QuantType::Q4_0 => Q4_0_BLOCK_BYTES,
+        QuantType::Q8_0 => Q8_0_BLOCK_BYTES,
+        QuantType::Q5_0 => Q5_0_BLOCK_BYTES,
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "gemv_group".to_owned(),
+                reason: format!("unsupported quant {other:?} for gemv_prequant_group_q8_0"),
+            });
+        }
+    };
+    let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+    let mut total_rows = 0_usize;
+    for (out, raw, rows) in specs.iter() {
+        let need = rows.saturating_mul(stride_bytes);
+        if out.len() != *rows || raw.len() < need {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "gemv_prequant_group_q8_0".to_owned(),
+                offset: 0,
+                byte_len: raw.len(),
+                buffer_len: need,
+                reason: format!(
+                    "group spec mismatch: out={}, rows={rows}, raw_len={}, need={need}",
+                    out.len(),
+                    raw.len()
+                ),
+            });
+        }
+        total_rows = total_rows.saturating_add(*rows);
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let eval_slice = |out: &mut [f32], raw: &[u8], rows: usize| match quant {
+        QuantType::Q4_0 => run_4row_rows_impl(
+            out,
+            raw,
+            rows,
+            stride_bytes,
+            0,
+            stride_bytes,
+            x_blocks,
+            false,
+            dot_q4_0_q8_0_4row,
+            dot_q4_0_q8_0_row,
+        ),
+        QuantType::Q8_0 => run_4row_rows_impl(
+            out,
+            raw,
+            rows,
+            stride_bytes,
+            0,
+            stride_bytes,
+            x_blocks,
+            false,
+            dot_q8_0_q8_0_4row,
+            dot_q8_0_q8_0_row,
+        ),
+        QuantType::Q5_0 => run_4row_rows_impl(
+            out,
+            raw,
+            rows,
+            stride_bytes,
+            0,
+            stride_bytes,
+            x_blocks,
+            false,
+            dot_q5_0_q8_0_4row,
+            dot_q5_0_q8_0_row,
+        ),
+        _ => {}
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if specs.len() <= 4
+        && let Some((workers, chunk_rows)) =
+            macos_gemv_workers_and_chunk(total_rows, stride_bytes, 4)
+    {
+        let mut table = [(0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        let dispatched =
+            crate::aarch64_m5::try_spin_parallel_tiles(workers, tile_cursor, &|global_tile| {
+                for &(out_addr, raw_addr, rows, t_start, t_count, raw_len) in &table[..n_specs] {
+                    if global_tile >= t_start && global_tile < t_start + t_count {
+                        let local_tile = global_tile - t_start;
+                        let row_start = local_tile * chunk_rows;
+                        let chunk_len = (rows - row_start).min(chunk_rows);
+                        let byte_start = row_start * stride_bytes;
+                        let byte_end = (row_start + chunk_len) * stride_bytes;
+                        debug_assert!(byte_end <= raw_len);
+                        // SAFETY: Validated non-overlapping output and readable raw slices per spec/tile.
+                        let (out_chunk, raw_chunk) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(row_start),
+                                    chunk_len,
+                                ),
+                                core::slice::from_raw_parts(
+                                    (raw_addr as *const u8).add(byte_start),
+                                    byte_end - byte_start,
+                                ),
+                            )
+                        };
+                        eval_slice(out_chunk, raw_chunk, chunk_len);
+                        break;
+                    }
+                }
+            });
+        if dispatched {
+            return Ok(());
+        }
+    }
+    for (out, raw, rows) in specs.iter_mut() {
+        if *rows > 0 {
+            eval_slice(out, raw, *rows);
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates up to 4 mixed `Q4_K_M`/`Q5_K`/`Q6_K`/`TQ2_0` GEMV projections sharing one
+/// pre-quantized [`BlockQ8K`] activation vector across a single macOS spin-team barrier.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] for unsupported quant formats or
+/// [`K3Error::TensorBoundsError`] on slice length mismatches.
+#[allow(clippy::too_many_lines)]
+pub fn gemv_prequant_group_q8k(
+    specs: &mut [(&mut [f32], &[u8], usize, QuantType)],
+    x_blocks: &[BlockQ8K],
+) -> Result<(), K3Error> {
+    let mut total_rows = 0_usize;
+    let mut max_stride = 0_usize;
+    let mut strides = [0_usize; 4];
+    for (i, (out, raw, rows, quant)) in specs.iter().enumerate() {
+        let blk_bytes = match *quant {
+            QuantType::Q4_K_M => Q4_K_M_BLOCK_BYTES,
+            QuantType::Q5_K => Q5_K_BLOCK_BYTES,
+            QuantType::Q6_K => Q6_K_BLOCK_BYTES,
+            QuantType::TQ2_0 => TQ2_0_BLOCK_BYTES,
+            other => {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "gemv_group_q8k".to_owned(),
+                    reason: format!("unsupported quant {other:?} for gemv_prequant_group_q8k"),
+                });
+            }
+        };
+        let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+        let need = rows.saturating_mul(stride_bytes);
+        if out.len() != *rows || raw.len() < need {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "gemv_prequant_group_q8k".to_owned(),
+                offset: 0,
+                byte_len: raw.len(),
+                buffer_len: need,
+                reason: format!(
+                    "group q8k spec mismatch: out={}, rows={rows}, raw_len={}, need={need}",
+                    out.len(),
+                    raw.len()
+                ),
+            });
+        }
+        if i < 4 {
+            strides[i] = stride_bytes;
+        }
+        max_stride = max_stride.max(stride_bytes);
+        total_rows = total_rows.saturating_add(*rows);
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let eval_slice =
+        |out: &mut [f32], raw: &[u8], rows: usize, quant: QuantType, stride_bytes: usize| {
+            match quant {
+                QuantType::Q4_K_M => run_4row_rows_impl(
+                    out,
+                    raw,
+                    rows,
+                    stride_bytes,
+                    0,
+                    stride_bytes,
+                    x_blocks,
+                    false,
+                    dot_q4_k_q8_k_4row_dispatch,
+                    dot_q4_k_q8_k_row_dispatch,
+                ),
+                QuantType::Q5_K => run_4row_rows_impl(
+                    out,
+                    raw,
+                    rows,
+                    stride_bytes,
+                    0,
+                    stride_bytes,
+                    x_blocks,
+                    false,
+                    dot_q5_k_q8_k_4row_dispatch,
+                    dot_q5_k_q8_k_row_dispatch,
+                ),
+                QuantType::Q6_K => run_4row_rows_impl(
+                    out,
+                    raw,
+                    rows,
+                    stride_bytes,
+                    0,
+                    stride_bytes,
+                    x_blocks,
+                    false,
+                    dot_q6_k_q8_k_4row_dispatch,
+                    dot_q6_k_q8_k_row_dispatch,
+                ),
+                QuantType::TQ2_0 => run_4row_rows_impl(
+                    out,
+                    raw,
+                    rows,
+                    stride_bytes,
+                    0,
+                    stride_bytes,
+                    x_blocks,
+                    false,
+                    dot_tq2_0_q8_k_4row,
+                    dot_tq2_0_q8_k_row,
+                ),
+                _ => {}
+            }
+        };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if specs.len() <= 4
+        && let Some((workers, chunk_rows)) = macos_gemv_workers_and_chunk(total_rows, max_stride, 4)
+    {
+        let mut table = [(
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            QuantType::Q4_K_M,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+                strides[i],
+                *quant,
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        let dispatched =
+            crate::aarch64_m5::try_spin_parallel_tiles(workers, tile_cursor, &|global_tile| {
+                for &(out_addr, raw_addr, rows, t_start, t_count, raw_len, stride_bytes, quant) in
+                    &table[..n_specs]
+                {
+                    if global_tile >= t_start && global_tile < t_start + t_count {
+                        let local_tile = global_tile - t_start;
+                        let row_start = local_tile * chunk_rows;
+                        let chunk_len = (rows - row_start).min(chunk_rows);
+                        let byte_start = row_start * stride_bytes;
+                        let byte_end = (row_start + chunk_len) * stride_bytes;
+                        debug_assert!(byte_end <= raw_len);
+                        // SAFETY: Disjoint output and readable raw slices per spec/tile.
+                        let (out_chunk, raw_chunk) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(row_start),
+                                    chunk_len,
+                                ),
+                                core::slice::from_raw_parts(
+                                    (raw_addr as *const u8).add(byte_start),
+                                    byte_end - byte_start,
+                                ),
+                            )
+                        };
+                        eval_slice(out_chunk, raw_chunk, chunk_len, quant, stride_bytes);
+                        break;
+                    }
+                }
+            });
+        if dispatched {
+            return Ok(());
+        }
+    }
+    for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
+        if *rows > 0 {
+            let stride = if i < 4 {
+                strides[i]
+            } else {
+                let blk_bytes = match *quant {
+                    QuantType::Q4_K_M => Q4_K_M_BLOCK_BYTES,
+                    QuantType::Q5_K => Q5_K_BLOCK_BYTES,
+                    QuantType::Q6_K => Q6_K_BLOCK_BYTES,
+                    QuantType::TQ2_0 => TQ2_0_BLOCK_BYTES,
+                    _ => unreachable!(),
+                };
+                x_blocks.len().saturating_mul(blk_bytes)
+            };
+            eval_slice(out, raw, *rows, *quant, stride);
+        }
+    }
+    Ok(())
+}
+
+/// Fuses `gate` and `up` `Q4_0`/`Q8_0`/`Q5_0` GEMV projections with `SwiGLU` per L1-resident row
+/// tile, writing `silu(gate) * up` directly into `ffn_act` in a single spin-team barrier.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] for unsupported `quant` or [`K3Error::TensorBoundsError`]
+/// on slice length mismatches.
+#[allow(clippy::too_many_lines)]
+pub fn gemv_swiglu_pair_q8_0(
+    ffn_act: &mut [f32],
+    gate_raw: &[u8],
+    up_raw: &[u8],
+    rows: usize,
+    quant: QuantType,
+    x_blocks: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    let blk_bytes = match quant {
+        QuantType::Q4_0 => Q4_0_BLOCK_BYTES,
+        QuantType::Q8_0 => Q8_0_BLOCK_BYTES,
+        QuantType::Q5_0 => Q5_0_BLOCK_BYTES,
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "gemv_swiglu_pair_q8_0".to_owned(),
+                reason: format!("unsupported quant {other:?} for gemv_swiglu_pair_q8_0"),
+            });
+        }
+    };
+    let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+    let need = rows.saturating_mul(stride_bytes);
+    if ffn_act.len() != rows || gate_raw.len() < need || up_raw.len() < need {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "gemv_swiglu_pair_q8_0".to_owned(),
+            offset: 0,
+            byte_len: gate_raw.len().min(up_raw.len()),
+            buffer_len: need,
+            reason: format!(
+                "swiglu pair mismatch: out={}, rows={rows}, gate_len={}, up_len={}, need={need}",
+                ffn_act.len(),
+                gate_raw.len(),
+                up_raw.len()
+            ),
+        });
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let eval_chunk = |out_chunk: &mut [f32], g_chunk: &[u8], u_chunk: &[u8]| {
+        const SUB: usize = 256;
+        let mut g_tmp = [0.0_f32; SUB];
+        let mut u_tmp = [0.0_f32; SUB];
+        let mut off = 0_usize;
+        while off < out_chunk.len() {
+            let len = (out_chunk.len() - off).min(SUB);
+            let b0 = off * stride_bytes;
+            let b1 = (off + len) * stride_bytes;
+            match quant {
+                QuantType::Q4_0 => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q4_0_q8_0_4row,
+                        dot_q4_0_q8_0_row,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q4_0_q8_0_4row,
+                        dot_q4_0_q8_0_row,
+                    );
+                }
+                QuantType::Q8_0 => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q8_0_q8_0_4row,
+                        dot_q8_0_q8_0_row,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q8_0_q8_0_4row,
+                        dot_q8_0_q8_0_row,
+                    );
+                }
+                QuantType::Q5_0 => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q5_0_q8_0_4row,
+                        dot_q5_0_q8_0_row,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q5_0_q8_0_4row,
+                        dot_q5_0_q8_0_row,
+                    );
+                }
+                _ => {}
+            }
+            let _ = crate::swiglu::swiglu_f32(
+                &mut out_chunk[off..off + len],
+                &g_tmp[..len],
+                &u_tmp[..len],
+            );
+            off += len;
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if let Some((workers, chunk_rows)) =
+        macos_gemv_workers_and_chunk(rows, stride_bytes.saturating_mul(2), 4)
+    {
+        let num_tiles = rows.div_ceil(chunk_rows);
+        let out_addr = ffn_act.as_mut_ptr() as usize;
+        let g_addr = gate_raw.as_ptr() as usize;
+        let u_addr = up_raw.as_ptr() as usize;
+        let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(workers, num_tiles, &|tile| {
+            let row_start = tile * chunk_rows;
+            let chunk_len = (rows - row_start).min(chunk_rows);
+            let b0 = row_start * stride_bytes;
+            let b_len = chunk_len * stride_bytes;
+            // SAFETY: Dynamic tiles cover strictly disjoint output ranges and valid read slices.
+            let (out_chunk, g_chunk, u_chunk) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(row_start),
+                        chunk_len,
+                    ),
+                    core::slice::from_raw_parts((g_addr as *const u8).add(b0), b_len),
+                    core::slice::from_raw_parts((u_addr as *const u8).add(b0), b_len),
+                )
+            };
+            eval_chunk(out_chunk, g_chunk, u_chunk);
+        });
+        if dispatched {
+            return Ok(());
+        }
+    }
+    eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
+    Ok(())
+}
+
+/// Fuses `gate` and `up` `Q4_K_M`/`Q5_K`/`Q6_K` GEMV projections with `SwiGLU` per L1-resident
+/// row tile, writing `silu(gate) * up` directly into `ffn_act` in a single spin-team barrier.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] for unsupported `quant` or [`K3Error::TensorBoundsError`]
+/// on slice length mismatches.
+#[allow(clippy::too_many_lines)]
+pub fn gemv_swiglu_pair_q8k(
+    ffn_act: &mut [f32],
+    gate_raw: &[u8],
+    up_raw: &[u8],
+    rows: usize,
+    quant: QuantType,
+    x_blocks: &[BlockQ8K],
+) -> Result<(), K3Error> {
+    let blk_bytes = match quant {
+        QuantType::Q4_K_M => Q4_K_M_BLOCK_BYTES,
+        QuantType::Q5_K => Q5_K_BLOCK_BYTES,
+        QuantType::Q6_K => Q6_K_BLOCK_BYTES,
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "gemv_swiglu_pair_q8k".to_owned(),
+                reason: format!("unsupported quant {other:?} for gemv_swiglu_pair_q8k"),
+            });
+        }
+    };
+    let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+    let need = rows.saturating_mul(stride_bytes);
+    if ffn_act.len() != rows || gate_raw.len() < need || up_raw.len() < need {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "gemv_swiglu_pair_q8k".to_owned(),
+            offset: 0,
+            byte_len: gate_raw.len().min(up_raw.len()),
+            buffer_len: need,
+            reason: format!(
+                "swiglu q8k pair mismatch: out={}, rows={rows}, gate_len={}, up_len={}, need={need}",
+                ffn_act.len(),
+                gate_raw.len(),
+                up_raw.len()
+            ),
+        });
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    let eval_chunk = |out_chunk: &mut [f32], g_chunk: &[u8], u_chunk: &[u8]| {
+        const SUB: usize = 192;
+        let mut g_tmp = [0.0_f32; SUB];
+        let mut u_tmp = [0.0_f32; SUB];
+        let mut off = 0_usize;
+        while off < out_chunk.len() {
+            let len = (out_chunk.len() - off).min(SUB);
+            let b0 = off * stride_bytes;
+            let b1 = (off + len) * stride_bytes;
+            match quant {
+                QuantType::Q4_K_M => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q4_k_q8_k_4row_dispatch,
+                        dot_q4_k_q8_k_row_dispatch,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q4_k_q8_k_4row_dispatch,
+                        dot_q4_k_q8_k_row_dispatch,
+                    );
+                }
+                QuantType::Q5_K => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q5_k_q8_k_4row_dispatch,
+                        dot_q5_k_q8_k_row_dispatch,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q5_k_q8_k_4row_dispatch,
+                        dot_q5_k_q8_k_row_dispatch,
+                    );
+                }
+                QuantType::Q6_K => {
+                    run_4row_rows_impl(
+                        &mut g_tmp[..len],
+                        &g_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q6_k_q8_k_4row_dispatch,
+                        dot_q6_k_q8_k_row_dispatch,
+                    );
+                    run_4row_rows_impl(
+                        &mut u_tmp[..len],
+                        &u_chunk[b0..b1],
+                        len,
+                        stride_bytes,
+                        0,
+                        stride_bytes,
+                        x_blocks,
+                        false,
+                        dot_q6_k_q8_k_4row_dispatch,
+                        dot_q6_k_q8_k_row_dispatch,
+                    );
+                }
+                _ => {}
+            }
+            let _ = crate::swiglu::swiglu_f32(
+                &mut out_chunk[off..off + len],
+                &g_tmp[..len],
+                &u_tmp[..len],
+            );
+            off += len;
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if let Some((workers, chunk_rows)) =
+        macos_gemv_workers_and_chunk(rows, stride_bytes.saturating_mul(2), 4)
+    {
+        let num_tiles = rows.div_ceil(chunk_rows);
+        let out_addr = ffn_act.as_mut_ptr() as usize;
+        let g_addr = gate_raw.as_ptr() as usize;
+        let u_addr = up_raw.as_ptr() as usize;
+        let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(workers, num_tiles, &|tile| {
+            let row_start = tile * chunk_rows;
+            let chunk_len = (rows - row_start).min(chunk_rows);
+            let b0 = row_start * stride_bytes;
+            let b_len = chunk_len * stride_bytes;
+            // SAFETY: Dynamic tiles cover strictly disjoint output ranges and valid read slices.
+            let (out_chunk, g_chunk, u_chunk) = unsafe {
+                (
+                    core::slice::from_raw_parts_mut(
+                        (out_addr as *mut f32).add(row_start),
+                        chunk_len,
+                    ),
+                    core::slice::from_raw_parts((g_addr as *const u8).add(b0), b_len),
+                    core::slice::from_raw_parts((u_addr as *const u8).add(b0), b_len),
+                )
+            };
+            eval_chunk(out_chunk, g_chunk, u_chunk);
+        });
+        if dispatched {
+            return Ok(());
+        }
+    }
+    eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
+    Ok(())
+}
+
+/// Evaluates up to 4 `Q4_0`/`Q8_0`/`Q5_0` GEMV projections with distinct [`BlockQ8_0`] input
+/// vectors across a single macOS spin-team barrier (e.g. RWKV-7 shifted `r`, `k`, `v`).
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] for unsupported `quant` or [`K3Error::TensorBoundsError`]
+/// on slice length mismatches.
+#[allow(clippy::too_many_lines, clippy::type_complexity)]
+pub fn gemv_multi_input_q8_0_group(
+    specs: &mut [(&mut [f32], &[u8], usize, &[BlockQ8_0])],
+    quant: QuantType,
+) -> Result<(), K3Error> {
+    let blk_bytes = match quant {
+        QuantType::Q4_0 => Q4_0_BLOCK_BYTES,
+        QuantType::Q8_0 => Q8_0_BLOCK_BYTES,
+        QuantType::Q5_0 => Q5_0_BLOCK_BYTES,
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "gemv_multi_input_q8_0_group".to_owned(),
+                reason: format!("unsupported quant {other:?} for gemv_multi_input_q8_0_group"),
+            });
+        }
+    };
+    let mut total_rows = 0_usize;
+    let mut max_stride = 0_usize;
+    for (out, raw, rows, x_blocks) in specs.iter() {
+        let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+        let need = rows.saturating_mul(stride_bytes);
+        if out.len() != *rows || raw.len() < need {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "gemv_multi_input_q8_0_group".to_owned(),
+                offset: 0,
+                byte_len: raw.len(),
+                buffer_len: need,
+                reason: format!(
+                    "multi-input spec mismatch: out={}, rows={rows}, raw_len={}, need={need}",
+                    out.len(),
+                    raw.len()
+                ),
+            });
+        }
+        max_stride = max_stride.max(stride_bytes);
+        total_rows = total_rows.saturating_add(*rows);
+    }
+    if total_rows == 0 {
+        return Ok(());
+    }
+    let eval_slice = |out: &mut [f32], raw: &[u8], rows: usize, x_blocks: &[BlockQ8_0]| {
+        let stride_bytes = x_blocks.len().saturating_mul(blk_bytes);
+        match quant {
+            QuantType::Q4_0 => run_4row_rows_impl(
+                out,
+                raw,
+                rows,
+                stride_bytes,
+                0,
+                stride_bytes,
+                x_blocks,
+                false,
+                dot_q4_0_q8_0_4row,
+                dot_q4_0_q8_0_row,
+            ),
+            QuantType::Q8_0 => run_4row_rows_impl(
+                out,
+                raw,
+                rows,
+                stride_bytes,
+                0,
+                stride_bytes,
+                x_blocks,
+                false,
+                dot_q8_0_q8_0_4row,
+                dot_q8_0_q8_0_row,
+            ),
+            QuantType::Q5_0 => run_4row_rows_impl(
+                out,
+                raw,
+                rows,
+                stride_bytes,
+                0,
+                stride_bytes,
+                x_blocks,
+                false,
+                dot_q5_0_q8_0_4row,
+                dot_q5_0_q8_0_row,
+            ),
+            _ => {}
+        }
+    };
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if specs.len() <= 4
+        && let Some((workers, chunk_rows)) = macos_gemv_workers_and_chunk(total_rows, max_stride, 4)
+    {
+        let mut table = [(
+            0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, x_blocks)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            let stride = x_blocks.len().saturating_mul(blk_bytes);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                stride,
+                x_blocks.as_ptr() as usize,
+                x_blocks.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        let dispatched =
+            crate::aarch64_m5::try_spin_parallel_tiles(workers, tile_cursor, &|global_tile| {
+                for &(out_addr, raw_addr, rows, t_start, t_count, stride_bytes, x_addr, x_len) in
+                    &table[..n_specs]
+                {
+                    if global_tile >= t_start && global_tile < t_start + t_count {
+                        let local_tile = global_tile - t_start;
+                        let row_start = local_tile * chunk_rows;
+                        let chunk_len = (rows - row_start).min(chunk_rows);
+                        let byte_start = row_start * stride_bytes;
+                        let byte_len = chunk_len * stride_bytes;
+                        // SAFETY: Disjoint output ranges and live read-only weight and Q8_0 slices.
+                        let (out_chunk, raw_chunk, x_slice) = unsafe {
+                            (
+                                core::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(row_start),
+                                    chunk_len,
+                                ),
+                                core::slice::from_raw_parts(
+                                    (raw_addr as *const u8).add(byte_start),
+                                    byte_len,
+                                ),
+                                core::slice::from_raw_parts(x_addr as *const BlockQ8_0, x_len),
+                            )
+                        };
+                        eval_slice(out_chunk, raw_chunk, chunk_len, x_slice);
+                        break;
+                    }
+                }
+            });
+        if dispatched {
+            return Ok(());
+        }
+    }
+    for (out, raw, rows, x_blocks) in specs.iter_mut() {
+        if *rows > 0 {
+            eval_slice(out, raw, *rows, x_blocks);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
 pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     output: &mut [f32],
     raw_bytes: &[u8],
@@ -2469,6 +3371,54 @@ pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     F4: Fn(&[u8], &[u8], &[u8], &[u8], &[X]) -> [f32; 4] + Sync,
     F1: Fn(&[u8], &[X]) -> f32 + Sync,
 {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if let Some((workers, chunk_rows)) = macos_gemv_workers_and_chunk(rows, row_stride_bytes, 4) {
+        let num_tiles = rows.div_ceil(chunk_rows);
+        let out_addr = output.as_mut_ptr() as usize;
+        let dispatched = crate::aarch64_m5::try_spin_parallel_tiles(workers, num_tiles, &|tile| {
+            let row_start = tile * chunk_rows;
+            let chunk_len = (rows - row_start).min(chunk_rows);
+            let byte_start = row_start * row_stride_bytes;
+            let byte_end = (row_start + chunk_len) * row_stride_bytes;
+            // SAFETY: Dynamic tile indices `[row_start..row_start + chunk_len]` are strictly
+            // disjoint within `output[..rows]`, and caller blocks until all workers finish.
+            let out_chunk = unsafe {
+                core::slice::from_raw_parts_mut((out_addr as *mut f32).add(row_start), chunk_len)
+            };
+            run_4row_rows_impl(
+                out_chunk,
+                &raw_bytes[byte_start..byte_end],
+                chunk_len,
+                row_stride_bytes,
+                0,
+                row_stride_bytes,
+                x_blocks,
+                false,
+                &kernel_4x,
+                &kernel_1x,
+            );
+        });
+        if dispatched {
+            return;
+        }
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
+    if rows.saturating_mul(row_stride_bytes) < 131_072 {
+        run_4row_rows_impl(
+            output,
+            raw_bytes,
+            rows,
+            row_stride_bytes,
+            0,
+            row_stride_bytes,
+            x_blocks,
+            false,
+            kernel_4x,
+            kernel_1x,
+        );
+        return;
+    }
+
     #[cfg(not(miri))]
     if rows >= 128
         && rows.saturating_mul(x_blocks.len()) >= 512
@@ -2476,6 +3426,29 @@ pub(crate) fn run_4row_parallel_gemv<X, F4, F1>(
     {
         let threads = rayon::current_num_threads().max(1);
         if threads > 1 {
+            #[cfg(target_arch = "aarch64")]
+            let chunk_rows = {
+                const AARCH64_MIN_PAR_BYTES: usize = 16_384;
+                let total_bytes = rows.saturating_mul(row_stride_bytes);
+                if total_bytes < AARCH64_MIN_PAR_BYTES {
+                    return run_4row_rows_impl(
+                        output,
+                        raw_bytes,
+                        rows,
+                        row_stride_bytes,
+                        0,
+                        row_stride_bytes,
+                        x_blocks,
+                        false,
+                        kernel_4x,
+                        kernel_1x,
+                    );
+                }
+                rows.div_ceil(threads * 6)
+                    .clamp(16, 128)
+                    .next_multiple_of(4)
+            };
+            #[cfg(not(target_arch = "aarch64"))]
             let chunk_rows = rows.div_ceil(threads * 6).max(32).next_multiple_of(4);
             output[..rows]
                 .par_chunks_mut(chunk_rows)
@@ -4755,7 +5728,7 @@ fn dot_q4_k_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
     }
 }
 
-#[cfg(any(not(target_arch = "riscv64"), miri))]
+#[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
 #[inline]
 fn dot_q4_k_q8_k_4row(
     r0: &[u8],
@@ -4764,22 +5737,15 @@ fn dot_q4_k_q8_k_4row(
     r3: &[u8],
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
-    #[cfg(all(target_arch = "aarch64", not(miri)))]
-    {
-        crate::aarch64_m5::dot_q4_k_q8_k_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    let mut acc = [0.0_f32; 4];
+    for (idx, xb) in x_blocks.iter().enumerate() {
+        let off = idx * Q4_K_M_BLOCK_BYTES;
+        acc[0] += dot_q4_k_q8_k_block_scalar(&r0[off..off + Q4_K_M_BLOCK_BYTES], xb);
+        acc[1] += dot_q4_k_q8_k_block_scalar(&r1[off..off + Q4_K_M_BLOCK_BYTES], xb);
+        acc[2] += dot_q4_k_q8_k_block_scalar(&r2[off..off + Q4_K_M_BLOCK_BYTES], xb);
+        acc[3] += dot_q4_k_q8_k_block_scalar(&r3[off..off + Q4_K_M_BLOCK_BYTES], xb);
     }
-    #[cfg(any(not(target_arch = "aarch64"), miri))]
-    {
-        let mut acc = [0.0_f32; 4];
-        for (idx, xb) in x_blocks.iter().enumerate() {
-            let off = idx * Q4_K_M_BLOCK_BYTES;
-            acc[0] += dot_q4_k_q8_k_block_scalar(&r0[off..off + Q4_K_M_BLOCK_BYTES], xb);
-            acc[1] += dot_q4_k_q8_k_block_scalar(&r1[off..off + Q4_K_M_BLOCK_BYTES], xb);
-            acc[2] += dot_q4_k_q8_k_block_scalar(&r2[off..off + Q4_K_M_BLOCK_BYTES], xb);
-            acc[3] += dot_q4_k_q8_k_block_scalar(&r3[off..off + Q4_K_M_BLOCK_BYTES], xb);
-        }
-        acc
-    }
+    acc
 }
 
 #[inline]
@@ -5195,7 +6161,11 @@ pub(crate) fn dot_q4_k_q8_k_row_dispatch(w_blocks: &[u8], x_blocks: &[BlockQ8K])
     {
         dot_q4_k_q8_k_row_rvv(w_blocks, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q4_k_q8_k_row_aarch64(w_blocks, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_q4_k_q8_k_row(w_blocks, x_blocks)
     }
@@ -5213,7 +6183,11 @@ pub(crate) fn dot_q4_k_q8_k_4row_dispatch(
     {
         dot_q4_k_q8_k_4row_rvv(r0, r1, r2, r3, x_blocks)
     }
-    #[cfg(any(not(target_arch = "riscv64"), miri))]
+    #[cfg(all(target_arch = "aarch64", not(miri)))]
+    {
+        crate::aarch64_m5::dot_q4_k_q8_k_4row_aarch64(r0, r1, r2, r3, x_blocks)
+    }
+    #[cfg(any(not(any(target_arch = "riscv64", target_arch = "aarch64")), miri))]
     {
         dot_q4_k_q8_k_4row(r0, r1, r2, r3, x_blocks)
     }
