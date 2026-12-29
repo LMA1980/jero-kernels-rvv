@@ -48,7 +48,10 @@ use crate::quant_q8::{
     quantize_row_q8_0, quantize_row_q8_k,
 };
 #[cfg(all(target_arch = "riscv64", not(miri)))]
-use crate::quant_q8::{dot_q4_0_q8_0_1row_8tok, dot_q4_k_q8_k_1row_4tok, dot_q8_0_q8_0_1row_4tok};
+use crate::quant_q8::{
+    dot_q4_0_q8_0_1row_8tok, dot_q4_k_q8_k_1row_4tok, dot_q4_k_q8_k_4row_4tok_v256,
+    dot_q8_0_q8_0_1row_4tok, dot_q8_0_q8_0_4row_4tok_v256,
+};
 #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
 use crate::repack::{Aligned128, QuantizedActQ8};
 
@@ -1258,7 +1261,7 @@ pub fn matmul_prequant_q8_parallel(
 
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
-        if m >= 2 && crate::ime::has_ime() && quant_uses_q8k(quant).is_some() {
+        if crate::ime::should_use_ime_for_batch(m) && quant_uses_q8k(quant).is_some() {
             let act_ime = prequant.prepare_act_ime(inputs, m, k)?;
             return dispatch_adaptive_n_chunks(output, m, n, |n_start, chunk_n, dst| {
                 execute_ime_gemm_chunk_dst(
@@ -1421,15 +1424,12 @@ fn execute_q8k_gemm_chunk(
         while m_start + 4 <= m {
             let mut row_idx = 0_usize;
             while row_idx + 4 <= chunk_n {
-                let mut tile = [[0.0_f32; 4]; 4];
-                for col in 0..4_usize {
-                    let base = (n_start + row_idx + col) * row_stride_bytes;
-                    let r = &raw_bytes[base..base + row_stride_bytes];
-                    let dots = dot_q4_k_q8_k_1row_4tok(r, x_all, m_start, b_per_row);
-                    for (row_vals, &d) in tile.iter_mut().zip(dots.iter()) {
-                        row_vals[col] = d;
-                    }
-                }
+                let base = (n_start + row_idx) * row_stride_bytes;
+                let r0 = &raw_bytes[base..base + row_stride_bytes];
+                let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+                let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+                let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+                let tile = dot_q4_k_q8_k_4row_4tok_v256(r0, r1, r2, r3, x_all, m_start, b_per_row);
                 for (t, row_vals) in tile.iter().enumerate() {
                     dst.copy_row_slice(m_start + t, row_idx, row_vals);
                 }
@@ -1548,15 +1548,12 @@ fn execute_q8_0_gemm_chunk(
         while m_start + 4 <= m {
             let mut row_idx = 0_usize;
             while row_idx + 4 <= chunk_n {
-                let mut tile = [[0.0_f32; 4]; 4];
-                for col in 0..4_usize {
-                    let base = (n_start + row_idx + col) * row_stride_bytes;
-                    let r = &raw_bytes[base..base + row_stride_bytes];
-                    let dots = dot_q8_0_q8_0_1row_4tok(r, x_all, m_start, b_per_row);
-                    for (row_vals, &d) in tile.iter_mut().zip(dots.iter()) {
-                        row_vals[col] = d;
-                    }
-                }
+                let base = (n_start + row_idx) * row_stride_bytes;
+                let r0 = &raw_bytes[base..base + row_stride_bytes];
+                let r1 = &raw_bytes[base + row_stride_bytes..base + 2 * row_stride_bytes];
+                let r2 = &raw_bytes[base + 2 * row_stride_bytes..base + 3 * row_stride_bytes];
+                let r3 = &raw_bytes[base + 3 * row_stride_bytes..base + 4 * row_stride_bytes];
+                let tile = dot_q8_0_q8_0_4row_4tok_v256(r0, r1, r2, r3, x_all, m_start, b_per_row);
                 for (t, row_vals) in tile.iter().enumerate() {
                     dst.copy_row_slice(m_start + t, row_idx, row_vals);
                 }
@@ -1730,10 +1727,11 @@ pub(crate) fn unpack_super_block_to_ime_tiles(
                 }
                 QuantType::Q8_0 => {
                     let d = f16_to_f32_finite(u16::from_le_bytes([blk[0], blk[1]]));
-                    for (l, &b) in blk[2..34].iter().enumerate() {
-                        q_i8[l] = i8::from_ne_bytes([b]);
-                    }
-                    fill_row_chunks_2(&q_i8[..32], j, chunk_base, b_tiles);
+                    let (lo_sl, hi_sl) = b_tiles[chunk_base..chunk_base + 2].split_at_mut(1);
+                    let dst0 = &mut lo_sl[0].0[j * TILE_K..j * TILE_K + TILE_K];
+                    let dst1 = &mut hi_sl[0].0[j * TILE_K..j * TILE_K + TILE_K];
+                    dst0.copy_from_slice(&blk[2..18]);
+                    dst1.copy_from_slice(&blk[18..34]);
                     w_scales16[chunk_base][j] = d;
                     w_scales16[chunk_base + 1][j] = d;
                 }
@@ -2256,142 +2254,168 @@ fn execute_ime_gemm_chunk_dst(
     let mut w_mins16 = [[0.0_f32; TILE_N]; IME_CHUNKS_PER_SUPER];
     let mut c_i32 = [0_i32; TILE_C];
     let mut sums_tmp = [0.0_f32; TILE_M];
-    let mut local_acc = vec![0.0_f32; m * TILE_N];
+    let mut local_acc_owned = Vec::new();
+    thread_local! {
+        static TLS_IME_ACC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let acc_len = m * TILE_N;
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    let mut issued_vmadots = 0_u64;
+    let mut run_chunk = |local_acc: &mut Vec<f32>| {
+        local_acc.resize(acc_len, 0.0);
+        let mut row_off = 0_usize;
+        while row_off < chunk_n {
+            let r_rem = (chunk_n - row_off).min(TILE_N);
+            local_acc[..acc_len].fill(0.0);
 
-    let mut row_off = 0_usize;
-    while row_off < chunk_n {
-        let r_rem = (chunk_n - row_off).min(TILE_N);
-        local_acc.fill(0.0);
+            let mut col = 0_usize;
+            while col < k {
+                let c_elems = (k - col).min(IME_TILE_SUPER_ELEMS);
+                let c_chunks = c_elems / TILE_K;
+                let has_min = unpack_super_block_to_ime_tiles(
+                    quant,
+                    raw_bytes,
+                    row_stride_bytes,
+                    i2_s_scale,
+                    n_start + row_off,
+                    r_rem,
+                    col,
+                    c_elems,
+                    &mut b_tiles,
+                    &mut w_scales16,
+                    &mut w_mins16,
+                );
+                let chunk_start = col / TILE_K;
 
-        let mut col = 0_usize;
-        while col < k {
-            let c_elems = (k - col).min(IME_TILE_SUPER_ELEMS);
-            let c_chunks = c_elems / TILE_K;
-            let has_min = unpack_super_block_to_ime_tiles(
-                quant,
-                raw_bytes,
-                row_stride_bytes,
-                i2_s_scale,
-                n_start + row_off,
-                r_rem,
-                col,
-                c_elems,
-                &mut b_tiles,
-                &mut w_scales16,
-                &mut w_mins16,
-            );
-            let chunk_start = col / TILE_K;
+                for mt in 0..m_tiles {
+                    let active_m = (m - mt * TILE_M).min(TILE_M);
+                    let mut ci = 0_usize;
+                    while ci < c_chunks {
+                        let g_chunk = chunk_start + ci;
+                        let pair_fuse = (ci & 1) == 0
+                            && ci + 1 < c_chunks
+                            && (g_chunk & 1) == 0
+                            && tile_vec_bits_eq(&w_scales16[ci], &w_scales16[ci + 1])
+                            && (!has_min || tile_vec_bits_eq(&w_mins16[ci], &w_mins16[ci + 1]));
+                        let k_pair = if pair_fuse { 2 } else { 1 };
+                        let a_idx = mt * k_chunks_total + g_chunk;
+                        let b32 = g_chunk / 2;
+                        let sc_base = (mt * k_blocks32 + b32) * TILE_M;
+                        let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
 
-            for mt in 0..m_tiles {
-                let active_m = (m - mt * TILE_M).min(TILE_M);
-                let mut ci = 0_usize;
-                while ci < c_chunks {
-                    let g_chunk = chunk_start + ci;
-                    let pair_fuse = (ci & 1) == 0
-                        && ci + 1 < c_chunks
-                        && (g_chunk & 1) == 0
-                        && tile_vec_bits_eq(&w_scales16[ci], &w_scales16[ci + 1])
-                        && (!has_min || tile_vec_bits_eq(&w_mins16[ci], &w_mins16[ci + 1]));
-                    let k_pair = if pair_fuse { 2 } else { 1 };
-                    let a_idx = mt * k_chunks_total + g_chunk;
-                    let b32 = g_chunk / 2;
-                    let sc_base = (mt * k_blocks32 + b32) * TILE_M;
-                    let sum16_base = (mt * k_chunks_total + g_chunk) * TILE_M;
-
-                    #[cfg(all(target_arch = "riscv64", not(miri)))]
-                    if crate::ime::has_ime() {
-                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
-                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
-                        let sum_ptr = if has_min {
-                            if pair_fuse {
-                                for i in 0..active_m {
-                                    sums_tmp[i] = x_sums_16[sum16_base + i]
-                                        + x_sums_16[sum16_base + TILE_M + i];
+                        #[cfg(all(target_arch = "riscv64", not(miri)))]
+                        if crate::ime::has_ime() {
+                            let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                            let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                            let sum_ptr = if has_min {
+                                if pair_fuse {
+                                    for i in 0..active_m {
+                                        sums_tmp[i] = x_sums_16[sum16_base + i]
+                                            + x_sums_16[sum16_base + TILE_M + i];
+                                    }
+                                    sums_tmp.as_ptr()
+                                } else {
+                                    x_sums_16[sum16_base..].as_ptr()
                                 }
-                                sums_tmp.as_ptr()
                             } else {
-                                x_sums_16[sum16_base..].as_ptr()
+                                x_scales[sc_base..].as_ptr()
+                            };
+                            let mn_ptr = if has_min {
+                                w_mins16[ci].as_ptr()
+                            } else {
+                                w_scales16[ci].as_ptr()
+                            };
+                            // SAFETY: `a_sl`/`b_sl` hold `k_pair` contiguous `128B` tiles, `has_ime()`
+                            // is verified immediately prior on this executing thread, and `local_acc`
+                            // holds `active_m * TILE_N` writable `f32`s starting at `mt * TILE_M * TILE_N`.
+                            unsafe {
+                                ime_dot_and_postscale_rvv(
+                                    a_sl.as_ptr(),
+                                    b_sl.as_ptr(),
+                                    k_pair,
+                                    active_m,
+                                    r_rem,
+                                    has_min,
+                                    w_scales16[ci].as_ptr(),
+                                    mn_ptr,
+                                    x_scales[sc_base..].as_ptr(),
+                                    sum_ptr,
+                                    local_acc[mt * TILE_M * TILE_N..].as_mut_ptr(),
+                                );
                             }
-                        } else {
-                            x_scales[sc_base..].as_ptr()
-                        };
-                        let mn_ptr = if has_min {
-                            w_mins16[ci].as_ptr()
-                        } else {
-                            w_scales16[ci].as_ptr()
-                        };
-                        // SAFETY: `a_sl`/`b_sl` hold `k_pair` contiguous `128B` tiles, `has_ime()`
-                        // is verified immediately prior on this executing thread, and `local_acc`
-                        // holds `active_m * TILE_N` writable `f32`s starting at `mt * TILE_M * TILE_N`.
-                        unsafe {
-                            ime_dot_and_postscale_rvv(
-                                a_sl.as_ptr(),
-                                b_sl.as_ptr(),
-                                k_pair,
-                                active_m,
-                                r_rem,
-                                has_min,
-                                w_scales16[ci].as_ptr(),
-                                mn_ptr,
-                                x_scales[sc_base..].as_ptr(),
-                                sum_ptr,
-                                local_acc[mt * TILE_M * TILE_N..].as_mut_ptr(),
+                            issued_vmadots += k_pair as u64;
+                            ci += k_pair;
+                            continue;
+                        }
+                        #[cfg(all(target_arch = "riscv64", not(miri)))]
+                        {
+                            let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                            let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                            crate::ime::tile_dot_rvv_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
+                        }
+                        #[cfg(any(not(target_arch = "riscv64"), miri))]
+                        {
+                            let _ = &mut sums_tmp;
+                            let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
+                            let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
+                            crate::ime::tile_dot_scalar_rows(
+                                a_sl, b_sl, k_pair, active_m, &mut c_i32,
                             );
                         }
-                        ci += k_pair;
-                        continue;
-                    }
-                    #[cfg(all(target_arch = "riscv64", not(miri)))]
-                    {
-                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
-                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
-                        crate::ime::tile_dot_rvv_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
-                    }
-                    #[cfg(any(not(target_arch = "riscv64"), miri))]
-                    {
-                        let _ = &mut sums_tmp;
-                        let a_sl = Aligned128::slice_as_i8(&a_tiles[a_idx..a_idx + k_pair]);
-                        let b_sl = Aligned128::slice_as_i8(&b_tiles[ci..ci + k_pair]);
-                        crate::ime::tile_dot_scalar_rows(a_sl, b_sl, k_pair, active_m, &mut c_i32);
-                    }
 
-                    for i in 0..active_m {
-                        let a_sc = x_scales[sc_base + i];
-                        let a_sum = if has_min {
-                            if pair_fuse {
-                                x_sums_16[sum16_base + i] + x_sums_16[sum16_base + TILE_M + i]
-                            } else {
-                                x_sums_16[sum16_base + i]
-                            }
-                        } else {
-                            0.0
-                        };
-                        let out_row = &mut local_acc[(mt * TILE_M + i) * TILE_N..];
-                        for j in 0..r_rem {
-                            #[expect(
-                                clippy::cast_precision_loss,
-                                reason = "up to 32-element i8 dot product fits exact f32"
-                            )]
-                            let dot_f = c_i32[i * TILE_N + j] as f32;
-                            out_row[j] += (a_sc * w_scales16[ci][j]) * dot_f
-                                - if has_min {
-                                    w_mins16[ci][j] * a_sum
+                        for i in 0..active_m {
+                            let a_sc = x_scales[sc_base + i];
+                            let a_sum = if has_min {
+                                if pair_fuse {
+                                    x_sums_16[sum16_base + i] + x_sums_16[sum16_base + TILE_M + i]
                                 } else {
-                                    0.0
-                                };
+                                    x_sums_16[sum16_base + i]
+                                }
+                            } else {
+                                0.0
+                            };
+                            let out_row = &mut local_acc[(mt * TILE_M + i) * TILE_N..];
+                            for j in 0..r_rem {
+                                #[expect(
+                                    clippy::cast_precision_loss,
+                                    reason = "up to 32-element i8 dot product fits exact f32"
+                                )]
+                                let dot_f = c_i32[i * TILE_N + j] as f32;
+                                out_row[j] += (a_sc * w_scales16[ci][j]) * dot_f
+                                    - if has_min {
+                                        w_mins16[ci][j] * a_sum
+                                    } else {
+                                        0.0
+                                    };
+                            }
                         }
+                        ci += k_pair;
                     }
-                    ci += k_pair;
                 }
+                col += c_elems;
             }
-            col += c_elems;
-        }
 
-        for tok in 0..m {
-            let src_r = &local_acc[tok * TILE_N..tok * TILE_N + r_rem];
-            dst.copy_row_slice(tok, row_off, src_r);
+            for tok in 0..m {
+                let src_r = &local_acc[tok * TILE_N..tok * TILE_N + r_rem];
+                dst.copy_row_slice(tok, row_off, src_r);
+            }
+            row_off += r_rem;
         }
-        row_off += r_rem;
+    };
+    let ran_tls = TLS_IME_ACC.try_with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            run_chunk(&mut buf);
+            true
+        } else {
+            false
+        }
+    });
+    if !matches!(ran_tls, Ok(true)) {
+        run_chunk(&mut local_acc_owned);
+    }
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if issued_vmadots > 0 {
+        crate::ime::record_ime_vmadot(issued_vmadots);
     }
 }
 

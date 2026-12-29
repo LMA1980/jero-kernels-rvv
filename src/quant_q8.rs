@@ -2152,6 +2152,125 @@ fn dot_q8_0_q8_0_block_4x_v256(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+fn dot_q8_0_q8_0_batch_4x_v1024(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px_blk: *const u8,
+    cnt: usize,
+    out_i32: &mut [[i32; 4]],
+) {
+    // SAFETY: Caller guarantees `vlenb >= 128` (`VLEN >= 1024`), `cnt <= out_i32.len()`, each
+    // `pw*` holds `cnt` consecutive `Q8_0` blocks (`34` bytes stride, `qs` at `+2`), and `px_blk`
+    // holds `cnt` consecutive `BlockQ8_0` structs (`36` bytes stride, `qs` at `+4`).
+    // Uses `e8,mf2` -> `e16,mf2` -> `e32,m1` (`LMUL <= 1`) to avoid multi-register expansion on
+    // wide in-order cores while preserving bit-identical `i32` dot products.
+    unsafe {
+        let pairs = cnt / 2;
+        let tail = cnt & 1;
+        core::arch::asm!(
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "beqz {pairs}, 3f",
+            "2:",
+            // Block 0
+            "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+            "addi t0, {px}, 4",
+            "vle8.v v16, (t0)",
+            "vle8.v v4, ({pw0})",
+            "vle8.v v5, ({pw1})",
+            "vle8.v v6, ({pw2})",
+            "vle8.v v7, ({pw3})",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v21, v5, v16",
+            "vwmul.vv v22, v6, v16",
+            "vwmul.vv v23, v7, v16",
+            "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v21, v0",
+            "vwredsum.vs v3, v22, v0",
+            "vwredsum.vs v8, v23, v0",
+            // Block 1
+            "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+            "addi t0, {px}, 40",
+            "vle8.v v16, (t0)",
+            "addi t0, {pw0}, 34", "vle8.v v4, (t0)",
+            "addi t1, {pw1}, 34", "vle8.v v5, (t1)",
+            "addi t2, {pw2}, 34", "vle8.v v6, (t2)",
+            "addi t3, {pw3}, 34", "vle8.v v7, (t3)",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v21, v5, v16",
+            "vwmul.vv v22, v6, v16",
+            "vwmul.vv v23, v7, v16",
+            "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+            "vwredsum.vs v9,  v20, v0",
+            "vwredsum.vs v10, v21, v0",
+            "vwredsum.vs v11, v22, v0",
+            "vwredsum.vs v12, v23, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v1",  "sw t0, 0({po})",
+            "vmv.x.s t0, v2",  "sw t0, 4({po})",
+            "vmv.x.s t0, v3",  "sw t0, 8({po})",
+            "vmv.x.s t0, v8",  "sw t0, 12({po})",
+            "vmv.x.s t0, v9",  "sw t0, 16({po})",
+            "vmv.x.s t0, v10", "sw t0, 20({po})",
+            "vmv.x.s t0, v11", "sw t0, 24({po})",
+            "vmv.x.s t0, v12", "sw t0, 28({po})",
+            "addi {pw0}, {pw0}, 68",
+            "addi {pw1}, {pw1}, 68",
+            "addi {pw2}, {pw2}, 68",
+            "addi {pw3}, {pw3}, 68",
+            "addi {px}, {px}, 72",
+            "addi {po}, {po}, 32",
+            "addi {pairs}, {pairs}, -1",
+            "bnez {pairs}, 2b",
+            "3:",
+            "beqz {tail}, 4f",
+            "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+            "addi t0, {px}, 4",
+            "vle8.v v16, (t0)",
+            "vle8.v v4, ({pw0})",
+            "vle8.v v5, ({pw1})",
+            "vle8.v v6, ({pw2})",
+            "vle8.v v7, ({pw3})",
+            "vwmul.vv v20, v4, v16",
+            "vwmul.vv v21, v5, v16",
+            "vwmul.vv v22, v6, v16",
+            "vwmul.vv v23, v7, v16",
+            "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+            "vwredsum.vs v1, v20, v0",
+            "vwredsum.vs v2, v21, v0",
+            "vwredsum.vs v3, v22, v0",
+            "vwredsum.vs v8, v23, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v1", "sw t0, 0({po})",
+            "vmv.x.s t0, v2", "sw t0, 4({po})",
+            "vmv.x.s t0, v3", "sw t0, 8({po})",
+            "vmv.x.s t0, v8", "sw t0, 12({po})",
+            "4:",
+            pw0 = inout(reg) pw0 => _,
+            pw1 = inout(reg) pw1 => _,
+            pw2 = inout(reg) pw2 => _,
+            pw3 = inout(reg) pw3 => _,
+            px = inout(reg) px_blk => _,
+            po = inout(reg) out_i32.as_mut_ptr() => _,
+            pairs = inout(reg) pairs => _,
+            tail = in(reg) tail,
+            vl32 = in(reg) 32_usize,
+            out("t0") _, out("t1") _, out("t2") _, out("t3") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _,
+            out("v16") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
 fn dot_q8_0_q8_0_4row_v256(
     r0: &[u8],
     r1: &[u8],
@@ -2160,6 +2279,7 @@ fn dot_q8_0_q8_0_4row_v256(
     x_blocks: &[BlockQ8_0],
 ) -> [f32; 4] {
     const K_BATCH: usize = 8;
+    let use_v1024 = crate::ime::vlen_bytes() >= 128;
     let mut acc = [0.0_f32; 4];
     let mut dots = [[0_i32; 4]; K_BATCH];
     let n_blks = x_blocks.len();
@@ -2167,15 +2287,27 @@ fn dot_q8_0_q8_0_4row_v256(
     while base < n_blks {
         let len = (n_blks - base).min(K_BATCH);
         let w_off = base * Q8_0_BLOCK_BYTES;
-        dot_q8_0_q8_0_batch_4x_v256(
-            r0[w_off + 2..].as_ptr(),
-            r1[w_off + 2..].as_ptr(),
-            r2[w_off + 2..].as_ptr(),
-            r3[w_off + 2..].as_ptr(),
-            x_blocks[base..].as_ptr().cast::<u8>(),
-            len,
-            &mut dots[..len],
-        );
+        if use_v1024 {
+            dot_q8_0_q8_0_batch_4x_v1024(
+                r0[w_off + 2..].as_ptr(),
+                r1[w_off + 2..].as_ptr(),
+                r2[w_off + 2..].as_ptr(),
+                r3[w_off + 2..].as_ptr(),
+                x_blocks[base..].as_ptr().cast::<u8>(),
+                len,
+                &mut dots[..len],
+            );
+        } else {
+            dot_q8_0_q8_0_batch_4x_v256(
+                r0[w_off + 2..].as_ptr(),
+                r1[w_off + 2..].as_ptr(),
+                r2[w_off + 2..].as_ptr(),
+                r3[w_off + 2..].as_ptr(),
+                x_blocks[base..].as_ptr().cast::<u8>(),
+                len,
+                &mut dots[..len],
+            );
+        }
         for (i, d_row) in dots[..len].iter().enumerate() {
             let xb = &x_blocks[base + i];
             if xb.d == 0.0 {
@@ -2192,6 +2324,143 @@ fn dot_q8_0_q8_0_4row_v256(
                 * (f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])) * xb.d);
         }
         base += len;
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row x 4-token Q8_0 RVV kernel loads each weight and activation block once"
+)]
+pub(crate) fn dot_q8_0_q8_0_4row_4tok_v256(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_all: &[BlockQ8_0],
+    m_start: usize,
+    b_per_row: usize,
+) -> [[f32; 4]; 4] {
+    if crate::ime::vlen_bytes() < 32 {
+        let mut out = [[0.0_f32; 4]; 4];
+        let rows = [r0, r1, r2, r3];
+        for (c, &w_row) in rows.iter().enumerate() {
+            let dots = dot_q8_0_q8_0_1row_4tok(w_row, x_all, m_start, b_per_row);
+            for (t, &d) in dots.iter().enumerate() {
+                out[t][c] = d;
+            }
+        }
+        return out;
+    }
+    let mut acc = [[0.0_f32; 4]; 4];
+    let mut dots = [0_i32; 16];
+    for b_idx in 0..b_per_row {
+        let off = b_idx * Q8_0_BLOCK_BYTES;
+        let dw = [
+            f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])),
+        ];
+        if dw[0] == 0.0 && dw[1] == 0.0 && dw[2] == 0.0 && dw[3] == 0.0 {
+            continue;
+        }
+        let x0 = &x_all[m_start * b_per_row + b_idx];
+        let x1 = &x_all[(m_start + 1) * b_per_row + b_idx];
+        let x2 = &x_all[(m_start + 2) * b_per_row + b_idx];
+        let x3 = &x_all[(m_start + 3) * b_per_row + b_idx];
+        // SAFETY: `vlenb >= 32`, each `r*[off+2..]` and `x*.qs` holds 32 readable `i8` bytes,
+        // and `dots` holds 16 writable `i32` entries (`[tok][row]`).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vle8.v v12, ({pw0})",
+                "vle8.v v13, ({pw1})",
+                "vle8.v v14, ({pw2})",
+                "vle8.v v15, ({pw3})",
+                "vle8.v v4,  ({px0})",
+                "vle8.v v5,  ({px1})",
+                "vle8.v v6,  ({px2})",
+                "vle8.v v7,  ({px3})",
+                // Token 0
+                "vwmul.vv v20, v12, v4", "vwmul.vv v22, v13, v4",
+                "vwmul.vv v24, v14, v4", "vwmul.vv v26, v15, v4",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 0({po})",
+                "vmv.x.s t0, v2", "sw t0, 4({po})",
+                "vmv.x.s t0, v3", "sw t0, 8({po})",
+                "vmv.x.s t0, v8", "sw t0, 12({po})",
+                // Token 1
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v5", "vwmul.vv v22, v13, v5",
+                "vwmul.vv v24, v14, v5", "vwmul.vv v26, v15, v5",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 16({po})",
+                "vmv.x.s t0, v2", "sw t0, 20({po})",
+                "vmv.x.s t0, v3", "sw t0, 24({po})",
+                "vmv.x.s t0, v8", "sw t0, 28({po})",
+                // Token 2
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v6", "vwmul.vv v22, v13, v6",
+                "vwmul.vv v24, v14, v6", "vwmul.vv v26, v15, v6",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 32({po})",
+                "vmv.x.s t0, v2", "sw t0, 36({po})",
+                "vmv.x.s t0, v3", "sw t0, 40({po})",
+                "vmv.x.s t0, v8", "sw t0, 44({po})",
+                // Token 3
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v7", "vwmul.vv v22, v13, v7",
+                "vwmul.vv v24, v14, v7", "vwmul.vv v26, v15, v7",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 48({po})",
+                "vmv.x.s t0, v2", "sw t0, 52({po})",
+                "vmv.x.s t0, v3", "sw t0, 56({po})",
+                "vmv.x.s t0, v8", "sw t0, 60({po})",
+                pw0 = in(reg) r0[off + 2..].as_ptr(),
+                pw1 = in(reg) r1[off + 2..].as_ptr(),
+                pw2 = in(reg) r2[off + 2..].as_ptr(),
+                pw3 = in(reg) r3[off + 2..].as_ptr(),
+                px0 = in(reg) x0.qs.as_ptr(),
+                px1 = in(reg) x1.qs.as_ptr(),
+                px2 = in(reg) x2.qs.as_ptr(),
+                px3 = in(reg) x3.qs.as_ptr(),
+                po = in(reg) dots.as_mut_ptr(),
+                vl32 = in(reg) 32_usize,
+                out("t0") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                options(nostack),
+            );
+        }
+        let xd = [x0.d, x1.d, x2.d, x3.d];
+        for (t, &xd_t) in xd.iter().enumerate() {
+            if xd_t == 0.0 {
+                continue;
+            }
+            for r in 0..4 {
+                acc[t][r] += i32_to_f32(dots[t * 4 + r]) * (dw[r] * xd_t);
+            }
+        }
     }
     acc
 }
@@ -2648,6 +2917,54 @@ pub fn gemv_prequant_group_q8_0(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, raw_len) in &table[..n_specs] {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_end = (row_start + chunk_len) * stride_bytes;
+                    debug_assert!(byte_end <= raw_len);
+                    // SAFETY: Disjoint output ranges and live read-only weight slices per tile.
+                    let (out_chunk, raw_chunk) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_end - byte_start,
+                            ),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len);
+                    break;
+                }
+            }
+        });
+        return Ok(());
+    }
     for (out, raw, rows) in specs.iter_mut() {
         if *rows > 0 {
             eval_slice(out, raw, *rows);
@@ -2825,6 +3142,67 @@ pub fn gemv_prequant_group_q8k(
         if dispatched {
             return Ok(());
         }
+    }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            QuantType::Q4_K_M,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+                strides[i],
+                *quant,
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, raw_len, stride_bytes, quant) in
+                &table[..n_specs]
+            {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_end = (row_start + chunk_len) * stride_bytes;
+                    debug_assert!(byte_end <= raw_len);
+                    // SAFETY: Disjoint output ranges and live read-only weight slices per tile.
+                    let (out_chunk, raw_chunk) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_end - byte_start,
+                            ),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len, quant, stride_bytes);
+                    break;
+                }
+            }
+        });
+        return Ok(());
     }
     for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
         if *rows > 0 {
@@ -3020,6 +3398,25 @@ pub fn gemv_swiglu_pair_q8_0(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        ffn_act
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(tile, out_chunk)| {
+                let row_start = tile * chunk_rows;
+                let b0 = row_start * stride_bytes;
+                let b_len = out_chunk.len() * stride_bytes;
+                eval_chunk(
+                    out_chunk,
+                    &gate_raw[b0..b0 + b_len],
+                    &up_raw[b0..b0 + b_len],
+                );
+            });
+        return Ok(());
+    }
     eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
     Ok(())
 }
@@ -3198,6 +3595,25 @@ pub fn gemv_swiglu_pair_q8k(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        ffn_act
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(tile, out_chunk)| {
+                let row_start = tile * chunk_rows;
+                let b0 = row_start * stride_bytes;
+                let b_len = out_chunk.len() * stride_bytes;
+                eval_chunk(
+                    out_chunk,
+                    &gate_raw[b0..b0 + b_len],
+                    &up_raw[b0..b0 + b_len],
+                );
+            });
+        return Ok(());
+    }
     eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
     Ok(())
 }
@@ -3348,6 +3764,61 @@ pub fn gemv_multi_input_q8_0_group(
         if dispatched {
             return Ok(());
         }
+    }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(
+            0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, x_blocks)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            let stride = x_blocks.len().saturating_mul(blk_bytes);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                stride,
+                x_blocks.as_ptr() as usize,
+                x_blocks.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, stride_bytes, x_addr, x_len) in
+                &table[..n_specs]
+            {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_len = chunk_len * stride_bytes;
+                    // SAFETY: Disjoint output ranges and live read-only weight and Q8_0 slices.
+                    let (out_chunk, raw_chunk, x_slice) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_len,
+                            ),
+                            core::slice::from_raw_parts(x_addr as *const BlockQ8_0, x_len),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len, x_slice);
+                    break;
+                }
+            }
+        });
+        return Ok(());
     }
     for (out, raw, rows, x_blocks) in specs.iter_mut() {
         if *rows > 0 {
@@ -4527,6 +4998,289 @@ fn dot_q4_k_block_4x_v256(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+fn dot_q4_k_block_4x_v1024(
+    pw0: *const u8,
+    pw1: *const u8,
+    pw2: *const u8,
+    pw3: *const u8,
+    px_qs: *const i8,
+    scs: &[[u8; 8]; 4],
+    out_sumi: &mut [i32; 4],
+) {
+    // SAFETY: Caller guarantees `vlenb >= 128` (`VLEN >= 1024`), each `pw*` holds 128 readable
+    // `Q4_K` nibble bytes, `px_qs` holds 256 readable `i8` bytes, and `scs` holds `4 x 8` scales
+    // in `0..63`. Uses `e8,mf2` -> `e16,mf2` -> `e32,m1` (`LMUL <= 1`) so all 4 accumulators fit
+    // in single registers `v16..v19`, issuing 4 `vredsum.vs` per 256-elem super-block with zero
+    // multi-register expansion and bit-identical `i32` sums.
+    unsafe {
+        core::arch::asm!(
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.v.i v0, 0",
+            "vsetvli zero, {vl32}, e32, m1, ta, ma",
+            "vmv.v.i v16, 0",
+            "vmv.v.i v17, 0",
+            "vmv.v.i v18, 0",
+            "vmv.v.i v19, 0",
+            "2:",
+            "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+            "addi t0, {px}, 32",
+            "vle8.v v6, ({px})",
+            "vle8.v v7, (t0)",
+            // Load 4 weight rows once per 64-element chunk
+            "vle8.v v2, ({pw0})",
+            "vle8.v v5, ({pw1})",
+            "vle8.v v8, ({pw2})",
+            "vle8.v v9, ({pw3})",
+            // Low nibbles x 4 rows -> v4, v10, v12, v14 (EEW=16, EMUL=m1)
+            "vand.vi v3, v2, 15", "vwmul.vv v4,  v3, v6",
+            "vand.vi v3, v5, 15", "vwmul.vv v10, v3, v6",
+            "vand.vi v3, v8, 15", "vwmul.vv v12, v3, v6",
+            "vand.vi v3, v9, 15", "vwmul.vv v14, v3, v6",
+            "lbu t0, 0({pscs})",
+            "lbu t1, 8({pscs})",
+            "lbu t2, 16({pscs})",
+            "lbu t3, 24({pscs})",
+            "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+            "vwmacc.vx v16, t0, v4",
+            "vwmacc.vx v17, t1, v10",
+            "vwmacc.vx v18, t2, v12",
+            "vwmacc.vx v19, t3, v14",
+            // High nibbles x 4 rows (reuse already-loaded v2, v5, v8, v9)
+            "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+            "vsrl.vi v3, v2, 4", "vwmul.vv v4,  v3, v7",
+            "vsrl.vi v3, v5, 4", "vwmul.vv v10, v3, v7",
+            "vsrl.vi v3, v8, 4", "vwmul.vv v12, v3, v7",
+            "vsrl.vi v3, v9, 4", "vwmul.vv v14, v3, v7",
+            "lbu t0, 1({pscs})",
+            "lbu t1, 9({pscs})",
+            "lbu t2, 17({pscs})",
+            "lbu t3, 25({pscs})",
+            "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+            "vwmacc.vx v16, t0, v4",
+            "vwmacc.vx v17, t1, v10",
+            "vwmacc.vx v18, t2, v12",
+            "vwmacc.vx v19, t3, v14",
+            "addi {pw0}, {pw0}, 32",
+            "addi {pw1}, {pw1}, 32",
+            "addi {pw2}, {pw2}, 32",
+            "addi {pw3}, {pw3}, 32",
+            "addi {px}, {px}, 64",
+            "addi {pscs}, {pscs}, 2",
+            "addi {rem}, {rem}, -1",
+            "bnez {rem}, 2b",
+            "vsetvli zero, {vl32}, e32, m1, ta, ma",
+            "vredsum.vs v1, v16, v0",
+            "vredsum.vs v2, v17, v0",
+            "vredsum.vs v3, v18, v0",
+            "vredsum.vs v4, v19, v0",
+            "vsetivli zero, 1, e32, m1, ta, ma",
+            "vmv.x.s t0, v1", "sw t0, 0({po})",
+            "vmv.x.s t0, v2", "sw t0, 4({po})",
+            "vmv.x.s t0, v3", "sw t0, 8({po})",
+            "vmv.x.s t0, v4", "sw t0, 12({po})",
+            pw0 = inout(reg) pw0 => _,
+            pw1 = inout(reg) pw1 => _,
+            pw2 = inout(reg) pw2 => _,
+            pw3 = inout(reg) pw3 => _,
+            px = inout(reg) px_qs => _,
+            pscs = inout(reg) scs.as_ptr() => _,
+            po = in(reg) out_sumi.as_mut_ptr(),
+            vl32 = in(reg) 32_usize,
+            rem = inout(reg) 4_usize => _,
+            out("t0") _, out("t1") _, out("t2") _, out("t3") _,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v8") _, out("v9") _, out("v10") _, out("v12") _, out("v14") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            options(nostack),
+        );
+    }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "2-row x 2-token Q4_K deferred-vredsum RVV kernel cuts reductions 8x"
+)]
+fn dot_q4_k_q8_k_2row_2tok_v256(
+    r0: &[u8],
+    r1: &[u8],
+    x_all: &[BlockQ8K],
+    m_start: usize,
+    b_per_row: usize,
+) -> [[f32; 2]; 2] {
+    let mut acc = [[0.0_f32; 2]; 2];
+    let mut sumi = [0_i32; 4]; // [r0t0, r0t1, r1t0, r1t1]
+    for b_idx in 0..b_per_row {
+        let off = b_idx * Q4_K_M_BLOCK_BYTES;
+        let wb0 = &r0[off..off + Q4_K_M_BLOCK_BYTES];
+        let wb1 = &r1[off..off + Q4_K_M_BLOCK_BYTES];
+        let d0 = f16_to_f32_fast(u16::from_le_bytes([wb0[0], wb0[1]]));
+        let dm0 = f16_to_f32_fast(u16::from_le_bytes([wb0[2], wb0[3]]));
+        let d1 = f16_to_f32_fast(u16::from_le_bytes([wb1[0], wb1[1]]));
+        let dm1 = f16_to_f32_fast(u16::from_le_bytes([wb1[2], wb1[3]]));
+        if d0 == 0.0 && dm0 == 0.0 && d1 == 0.0 && dm1 == 0.0 {
+            continue;
+        }
+        let (sc0, min0) = unpack_q4_q5_k_scales_mins(&wb0[4..16]);
+        let (sc1, min1) = unpack_q4_q5_k_scales_mins(&wb1[4..16]);
+        let x0 = &x_all[m_start * b_per_row + b_idx];
+        let x1 = &x_all[(m_start + 1) * b_per_row + b_idx];
+        // SAFETY: Caller guarantees `vlenb >= 32`, `wb0[16..144]` and `wb1[16..144]` hold 128
+        // readable bytes, and `x0.qs`/`x1.qs` hold 256 readable `i8` bytes. Keeps 4 `e32,m4`
+        // accumulators (`v16, v20, v24, v28`) live across all 4 chunks, issuing only 4 `vredsum.vs`
+        // per 256-element super-block with zero stack arrays (`max = 30,965,760 << i32::MAX`).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
+                "vsetvli zero, {vl32}, e32, m4, ta, ma",
+                "vmv.v.i v16, 0",
+                "vmv.v.i v20, 0",
+                "vmv.v.i v24, 0",
+                "vmv.v.i v28, 0",
+                "2:",
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vle8.v v1, ({px0})",
+                "vle8.v v2, ({px1})",
+                "vle8.v v5, ({pw0})",
+                "vle8.v v6, ({pw1})",
+                // Low nibbles x 2 rows x 2 tokens -> v8, v10, v12, v14
+                "vand.vi v3, v5, 15",
+                "vwmul.vv v8,  v3, v1",
+                "vwmul.vv v10, v3, v2",
+                "vand.vi v3, v6, 15",
+                "vwmul.vv v12, v3, v1",
+                "vwmul.vv v14, v3, v2",
+                "lbu t0, 0({ps0})",
+                "lbu t1, 0({ps1})",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwmacc.vx v16, t0, v8",
+                "vwmacc.vx v20, t0, v10",
+                "vwmacc.vx v24, t1, v12",
+                "vwmacc.vx v28, t1, v14",
+                // High nibbles x 2 rows x 2 tokens (reuse v5, v6)
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "addi t0, {px0}, 32", "vle8.v v1, (t0)",
+                "addi t1, {px1}, 32", "vle8.v v2, (t1)",
+                "vsrl.vi v3, v5, 4",
+                "vwmul.vv v8,  v3, v1",
+                "vwmul.vv v10, v3, v2",
+                "vsrl.vi v3, v6, 4",
+                "vwmul.vv v12, v3, v1",
+                "vwmul.vv v14, v3, v2",
+                "lbu t0, 1({ps0})",
+                "lbu t1, 1({ps1})",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwmacc.vx v16, t0, v8",
+                "vwmacc.vx v20, t0, v10",
+                "vwmacc.vx v24, t1, v12",
+                "vwmacc.vx v28, t1, v14",
+                "addi {pw0}, {pw0}, 32",
+                "addi {pw1}, {pw1}, 32",
+                "addi {px0}, {px0}, 64",
+                "addi {px1}, {px1}, 64",
+                "addi {ps0}, {ps0}, 2",
+                "addi {ps1}, {ps1}, 2",
+                "addi {rem}, {rem}, -1",
+                "bnez {rem}, 2b",
+                "vsetvli zero, {vl32}, e32, m4, ta, ma",
+                "vredsum.vs v1, v16, v0",
+                "vredsum.vs v2, v20, v0",
+                "vredsum.vs v3, v24, v0",
+                "vredsum.vs v4, v28, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 0({po})",
+                "vmv.x.s t0, v2", "sw t0, 4({po})",
+                "vmv.x.s t0, v3", "sw t0, 8({po})",
+                "vmv.x.s t0, v4", "sw t0, 12({po})",
+                pw0 = inout(reg) wb0[16..].as_ptr() => _,
+                pw1 = inout(reg) wb1[16..].as_ptr() => _,
+                px0 = inout(reg) x0.qs.as_ptr() => _,
+                px1 = inout(reg) x1.qs.as_ptr() => _,
+                ps0 = inout(reg) sc0.as_ptr() => _,
+                ps1 = inout(reg) sc1.as_ptr() => _,
+                po = in(reg) sumi.as_mut_ptr(),
+                vl32 = in(reg) 32_usize,
+                rem = inout(reg) 4_usize => _,
+                out("t0") _, out("t1") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack),
+            );
+        }
+        let ds = [d0, d1];
+        let dms = [dm0, dm1];
+        let min_tbl = [min0, min1];
+        let xs = [x0, x1];
+        for (t, xb) in xs.iter().enumerate() {
+            if xb.d == 0.0 {
+                continue;
+            }
+            for r in 0..2 {
+                let mut sum_m = 0_i32;
+                if dms[r] != 0.0 {
+                    for chunk in 0..4 {
+                        let is = chunk * 2;
+                        let bsum_lo =
+                            i32::from(xb.bsums[chunk * 4]) + i32::from(xb.bsums[chunk * 4 + 1]);
+                        let bsum_hi =
+                            i32::from(xb.bsums[chunk * 4 + 2]) + i32::from(xb.bsums[chunk * 4 + 3]);
+                        sum_m += i32::from(min_tbl[r][is]) * bsum_lo
+                            + i32::from(min_tbl[r][is + 1]) * bsum_hi;
+                    }
+                }
+                acc[t][r] += (ds[r] * xb.d) * i32_to_f32(sumi[r * 2 + t])
+                    - (dms[r] * xb.d) * i32_to_f32(sum_m);
+            }
+        }
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+pub(crate) fn dot_q4_k_q8_k_4row_4tok_v256(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_all: &[BlockQ8K],
+    m_start: usize,
+    b_per_row: usize,
+) -> [[f32; 4]; 4] {
+    if crate::ime::vlen_bytes() < 32 {
+        let mut out = [[0.0_f32; 4]; 4];
+        let rows = [r0, r1, r2, r3];
+        for (c, &w_row) in rows.iter().enumerate() {
+            let dots = dot_q4_k_q8_k_1row_4tok(w_row, x_all, m_start, b_per_row);
+            for (t, &d) in dots.iter().enumerate() {
+                out[t][c] = d;
+            }
+        }
+        return out;
+    }
+    let tl = dot_q4_k_q8_k_2row_2tok_v256(r0, r1, x_all, m_start, b_per_row);
+    let tr = dot_q4_k_q8_k_2row_2tok_v256(r2, r3, x_all, m_start, b_per_row);
+    let bl = dot_q4_k_q8_k_2row_2tok_v256(r0, r1, x_all, m_start + 2, b_per_row);
+    let br = dot_q4_k_q8_k_2row_2tok_v256(r2, r3, x_all, m_start + 2, b_per_row);
+    [
+        [tl[0][0], tl[0][1], tr[0][0], tr[0][1]],
+        [tl[1][0], tl[1][1], tr[1][0], tr[1][1]],
+        [bl[0][0], bl[0][1], br[0][0], br[0][1]],
+        [bl[1][0], bl[1][1], br[1][0], br[1][1]],
+    ]
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
 #[expect(
     clippy::too_many_lines,
     reason = "1-row x 4-token Q4_K deferred-vredsum RVV kernel cuts reductions 32 -> 4/superblock"
@@ -4773,6 +5527,10 @@ fn dot_q4_k_q8_k_row_rvv(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 {
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches VLEN=1024 and VLEN=256 4-row Q4_K RVV kernels with scalar fallback"
+)]
 fn dot_q4_k_q8_k_4row_rvv(
     r0: &[u8],
     r1: &[u8],
@@ -4781,6 +5539,7 @@ fn dot_q4_k_q8_k_4row_rvv(
     x_blocks: &[BlockQ8K],
 ) -> [f32; 4] {
     if crate::ime::vlen_bytes() >= 32 {
+        let use_v1024 = crate::ime::vlen_bytes() >= 128;
         let mut acc = [0.0_f32; 4];
         let mut sumi = [0_i32; 4];
         let mut scs = [[0_u8; 8]; 4];
@@ -4805,15 +5564,27 @@ fn dot_q4_k_q8_k_4row_rvv(
                 scs[r] = s;
                 mins[r] = m;
             }
-            dot_q4_k_block_4x_v256(
-                rows[0][16..].as_ptr(),
-                rows[1][16..].as_ptr(),
-                rows[2][16..].as_ptr(),
-                rows[3][16..].as_ptr(),
-                xb.qs.as_ptr(),
-                &scs,
-                &mut sumi,
-            );
+            if use_v1024 {
+                dot_q4_k_block_4x_v1024(
+                    rows[0][16..].as_ptr(),
+                    rows[1][16..].as_ptr(),
+                    rows[2][16..].as_ptr(),
+                    rows[3][16..].as_ptr(),
+                    xb.qs.as_ptr(),
+                    &scs,
+                    &mut sumi,
+                );
+            } else {
+                dot_q4_k_block_4x_v256(
+                    rows[0][16..].as_ptr(),
+                    rows[1][16..].as_ptr(),
+                    rows[2][16..].as_ptr(),
+                    rows[3][16..].as_ptr(),
+                    xb.qs.as_ptr(),
+                    &scs,
+                    &mut sumi,
+                );
+            }
             for r in 0..4 {
                 let d = f16_to_f32_fast(u16::from_le_bytes([rows[r][0], rows[r][1]]));
                 let dmin = f16_to_f32_fast(u16::from_le_bytes([rows[r][2], rows[r][3]]));
@@ -5910,6 +6681,114 @@ pub(crate) fn dot_tq2_0_q8_k_row(w_blocks: &[u8], x_blocks: &[BlockQ8K]) -> f32 
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+fn dot_tq2_0_q8_k_4row_v1024(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_blocks: &[BlockQ8K],
+) -> [f32; 4] {
+    let mut acc = [0.0_f32; 4];
+    let mut sumi = [0_i32; 4];
+    for (idx, xb) in x_blocks.iter().enumerate() {
+        if xb.d == 0.0 {
+            continue;
+        }
+        let off = idx * TQ2_0_BLOCK_BYTES;
+        let rows = [
+            &r0[off..off + TQ2_0_BLOCK_BYTES],
+            &r1[off..off + TQ2_0_BLOCK_BYTES],
+            &r2[off..off + TQ2_0_BLOCK_BYTES],
+            &r3[off..off + TQ2_0_BLOCK_BYTES],
+        ];
+        let pw_rows = [
+            rows[0].as_ptr(),
+            rows[1].as_ptr(),
+            rows[2].as_ptr(),
+            rows[3].as_ptr(),
+        ];
+        // SAFETY: Caller guarantees `vlenb >= 128` (`VLEN >= 1024`), each `pw_rows[r]` holds 64
+        // packed 2-bit trit bytes (`2 x 32B`), and `xb.qs` holds 256 `i8` bytes (`2 x 128B`).
+        // Unsigned `0..=3` products avoid `vadd.vi -1` (bias hoisted via `xb.bsums`), and
+        // `e8,mf2` -> `e16,mf2` -> `e32,m1` avoids multi-register expansion on in-order cores.
+        unsafe {
+            let px = xb.qs.as_ptr();
+            let hoff = 0_usize;
+            let rem = 2_usize;
+            core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v1, 0", "vmv.v.i v2, 0", "vmv.v.i v3, 0", "vmv.v.i v8, 0",
+                "2:",
+                "vsetvli zero, {vl32}, e8, mf2, ta, ma",
+                "addi t0, {px}, 32", "addi t1, {px}, 64", "addi t2, {px}, 96",
+                "vle8.v v16, ({px})", "vle8.v v17, (t0)", "vle8.v v18, (t1)", "vle8.v v19, (t2)",
+                // Row 0 -> v20
+                "ld t0, 0({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3",  "vwmul.vv v20, v5, v16",
+                "vsrl.vi v5, v4, 2",  "vand.vi v5, v5, 3", "vwmacc.vv v20, v5, v17",
+                "vsrl.vi v5, v4, 4",  "vand.vi v5, v5, 3", "vwmacc.vv v20, v5, v18",
+                "vsrl.vi v5, v4, 6",  "vwmacc.vv v20, v5, v19",
+                // Row 1 -> v21
+                "ld t0, 8({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3",  "vwmul.vv v21, v5, v16",
+                "vsrl.vi v5, v4, 2",  "vand.vi v5, v5, 3", "vwmacc.vv v21, v5, v17",
+                "vsrl.vi v5, v4, 4",  "vand.vi v5, v5, 3", "vwmacc.vv v21, v5, v18",
+                "vsrl.vi v5, v4, 6",  "vwmacc.vv v21, v5, v19",
+                // Row 2 -> v22
+                "ld t0, 16({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3",  "vwmul.vv v22, v5, v16",
+                "vsrl.vi v5, v4, 2",  "vand.vi v5, v5, 3", "vwmacc.vv v22, v5, v17",
+                "vsrl.vi v5, v4, 4",  "vand.vi v5, v5, 3", "vwmacc.vv v22, v5, v18",
+                "vsrl.vi v5, v4, 6",  "vwmacc.vv v22, v5, v19",
+                // Row 3 -> v23
+                "ld t0, 24({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
+                "vand.vi v5, v4, 3",  "vwmul.vv v23, v5, v16",
+                "vsrl.vi v5, v4, 2",  "vand.vi v5, v5, 3", "vwmacc.vv v23, v5, v17",
+                "vsrl.vi v5, v4, 4",  "vand.vi v5, v5, 3", "vwmacc.vv v23, v5, v18",
+                "vsrl.vi v5, v4, 6",  "vwmacc.vv v23, v5, v19",
+                "vsetvli zero, {vl32}, e16, mf2, ta, ma",
+                "vwredsum.vs v1, v20, v1",
+                "vwredsum.vs v2, v21, v2",
+                "vwredsum.vs v3, v22, v3",
+                "vwredsum.vs v8, v23, v8",
+                "addi {px}, {px}, 128",
+                "addi {hoff}, {hoff}, 32",
+                "addi {rem}, {rem}, -1",
+                "bnez {rem}, 2b",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 0({po})",
+                "vmv.x.s t0, v2", "sw t0, 4({po})",
+                "vmv.x.s t0, v3", "sw t0, 8({po})",
+                "vmv.x.s t0, v8", "sw t0, 12({po})",
+                pr = in(reg) pw_rows.as_ptr(),
+                px = inout(reg) px => _,
+                po = in(reg) sumi.as_mut_ptr(),
+                vl32 = in(reg) 32_usize,
+                hoff = inout(reg) hoff => _,
+                rem = inout(reg) rem => _,
+                out("t0") _, out("t1") _, out("t2") _,
+                out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v8") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                options(nostack),
+            );
+        }
+        let x_sum: i32 = xb.bsums.iter().map(|&b| i32::from(b)).sum();
+        acc[0] += i32_to_f32(sumi[0] - x_sum)
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[0][64], rows[0][65]])) * xb.d);
+        acc[1] += i32_to_f32(sumi[1] - x_sum)
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[1][64], rows[1][65]])) * xb.d);
+        acc[2] += i32_to_f32(sumi[2] - x_sum)
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[2][64], rows[2][65]])) * xb.d);
+        acc[3] += i32_to_f32(sumi[3] - x_sum)
+            * (f16_to_f32_fast(u16::from_le_bytes([rows[3][64], rows[3][65]])) * xb.d);
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
 fn dot_tq2_0_q8_k_4row_v256(
     r0: &[u8],
     r1: &[u8],
@@ -5937,8 +6816,9 @@ fn dot_tq2_0_q8_k_4row_v256(
             rows[3].as_ptr(),
         ];
         // SAFETY: `vlenb >= 32`, each `pw_rows[r]` holds 64 packed trit bytes (`2 x 32B`), and
-        // `xb.qs` holds 256 `i8` bytes (`2 x 128B`). Grouped `e8,m1 -> e16,m2 -> e32,m1` eliminates
-        // all `e32,m4` ops and stack accumulators; `v1, v2, v3, v8` accumulate exact `i32` across both halves.
+        // `xb.qs` holds 256 `i8` bytes (`2 x 128B`). Unsigned `0..=3` products avoid all 32
+        // `vadd.vi -1` vector instructions per super-block; the `-1` trit bias is subtracted once
+        // per row via `BlockQ8K::bsums`.
         unsafe {
             let px = xb.qs.as_ptr();
             let hoff = 0_usize;
@@ -5952,28 +6832,28 @@ fn dot_tq2_0_q8_k_4row_v256(
                 "vle8.v v16, ({px})", "vle8.v v17, (t0)", "vle8.v v18, (t1)", "vle8.v v19, (t2)",
                 // Row 0 -> v20:v21
                 "ld t0, 0({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
-                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v20, v5, v16",
-                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v17",
-                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v18",
-                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v20, v5, v19",
+                "vand.vi v5, v4, 3", "vwmul.vv v20, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vwmacc.vv v20, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vwmacc.vv v20, v5, v18",
+                "vsrl.vi v5, v4, 6", "vwmacc.vv v20, v5, v19",
                 // Row 1 -> v22:v23
                 "ld t0, 8({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
-                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v22, v5, v16",
-                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v17",
-                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v18",
-                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v22, v5, v19",
+                "vand.vi v5, v4, 3", "vwmul.vv v22, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vwmacc.vv v22, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vwmacc.vv v22, v5, v18",
+                "vsrl.vi v5, v4, 6", "vwmacc.vv v22, v5, v19",
                 // Row 2 -> v24:v25
                 "ld t0, 16({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
-                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v24, v5, v16",
-                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v17",
-                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v18",
-                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v24, v5, v19",
+                "vand.vi v5, v4, 3", "vwmul.vv v24, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vwmacc.vv v24, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vwmacc.vv v24, v5, v18",
+                "vsrl.vi v5, v4, 6", "vwmacc.vv v24, v5, v19",
                 // Row 3 -> v26:v27
                 "ld t0, 24({pr})", "add t0, t0, {hoff}", "vle8.v v4, (t0)",
-                "vand.vi v5, v4, 3", "vadd.vi v5, v5, -1", "vwmul.vv v26, v5, v16",
-                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v17",
-                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v18",
-                "vsrl.vi v5, v4, 6", "vand.vi v5, v5, 3", "vadd.vi v5, v5, -1", "vwmacc.vv v26, v5, v19",
+                "vand.vi v5, v4, 3", "vwmul.vv v26, v5, v16",
+                "vsrl.vi v5, v4, 2", "vand.vi v5, v5, 3", "vwmacc.vv v26, v5, v17",
+                "vsrl.vi v5, v4, 4", "vand.vi v5, v5, 3", "vwmacc.vv v26, v5, v18",
+                "vsrl.vi v5, v4, 6", "vwmacc.vv v26, v5, v19",
                 "vsetvli zero, {vl32}, e16, m2, ta, ma",
                 "vwredsum.vs v1, v20, v1",
                 "vwredsum.vs v2, v22, v2",
@@ -6003,13 +6883,14 @@ fn dot_tq2_0_q8_k_4row_v256(
                 options(nostack),
             );
         }
-        acc[0] += i32_to_f32(sumi[0])
+        let x_sum: i32 = xb.bsums.iter().map(|&b| i32::from(b)).sum();
+        acc[0] += i32_to_f32(sumi[0] - x_sum)
             * (f16_to_f32_fast(u16::from_le_bytes([rows[0][64], rows[0][65]])) * xb.d);
-        acc[1] += i32_to_f32(sumi[1])
+        acc[1] += i32_to_f32(sumi[1] - x_sum)
             * (f16_to_f32_fast(u16::from_le_bytes([rows[1][64], rows[1][65]])) * xb.d);
-        acc[2] += i32_to_f32(sumi[2])
+        acc[2] += i32_to_f32(sumi[2] - x_sum)
             * (f16_to_f32_fast(u16::from_le_bytes([rows[2][64], rows[2][65]])) * xb.d);
-        acc[3] += i32_to_f32(sumi[3])
+        acc[3] += i32_to_f32(sumi[3] - x_sum)
             * (f16_to_f32_fast(u16::from_le_bytes([rows[3][64], rows[3][65]])) * xb.d);
     }
     acc
@@ -6029,6 +6910,9 @@ pub(crate) fn dot_tq2_0_q8_k_4row(
     }
     #[cfg(all(target_arch = "riscv64", not(miri)))]
     {
+        if crate::ime::vlen_bytes() >= 128 {
+            return dot_tq2_0_q8_k_4row_v1024(r0, r1, r2, r3, x_blocks);
+        }
         if crate::ime::vlen_bytes() >= 32 {
             return dot_tq2_0_q8_k_4row_v256(r0, r1, r2, r3, x_blocks);
         }
