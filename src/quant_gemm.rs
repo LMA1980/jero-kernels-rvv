@@ -2222,7 +2222,6 @@ unsafe fn ime_dot_and_postscale_rvv(
             options(nostack),
         );
     }
-    crate::ime::record_ime_vmadot(k_pair as u64);
 }
 
 #[cfg(any(test, all(target_arch = "riscv64", not(miri))))]
@@ -2260,6 +2259,8 @@ fn execute_ime_gemm_chunk_dst(
         static TLS_IME_ACC: std::cell::RefCell<Vec<f32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     let acc_len = m * TILE_N;
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    let mut issued_vmadots = 0_u64;
     let mut run_chunk = |local_acc: &mut Vec<f32>| {
         local_acc.resize(acc_len, 0.0);
         let mut row_off = 0_usize;
@@ -2342,6 +2343,7 @@ fn execute_ime_gemm_chunk_dst(
                                     local_acc[mt * TILE_M * TILE_N..].as_mut_ptr(),
                                 );
                             }
+                            issued_vmadots += k_pair as u64;
                             ci += k_pair;
                             continue;
                         }
@@ -2410,6 +2412,10 @@ fn execute_ime_gemm_chunk_dst(
     });
     if !matches!(ran_tls, Ok(true)) {
         run_chunk(&mut local_acc_owned);
+    }
+    #[cfg(all(target_arch = "riscv64", not(miri)))]
+    if issued_vmadots > 0 {
+        crate::ime::record_ime_vmadot(issued_vmadots);
     }
 }
 
