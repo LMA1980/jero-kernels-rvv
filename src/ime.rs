@@ -54,10 +54,18 @@ static IME_TILE_CALLS: AtomicU64 = AtomicU64::new(0);
 static VECTOR_DOT_CALLS: AtomicU64 = AtomicU64::new(0);
 static IME_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Monotonic count of `smt.vmadot` instructions issued by [`gemm_i8_ime`] in this process.
+/// Monotonic count of `smt.vmadot` instructions issued by [`gemm_i8_ime`] and streaming IME GEMM
+/// kernels in this process.
 #[must_use]
 pub fn ime_vmadot_count() -> u64 {
     IME_TILE_CALLS.load(Ordering::Relaxed)
+}
+
+/// Records `issued` hardware `smt.vmadot` instructions executed by streaming IME GEMM kernels.
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+pub(crate) fn record_ime_vmadot(issued: u64) {
+    IME_TILE_CALLS.fetch_add(issued, Ordering::Relaxed);
 }
 
 /// Monotonic count of baseline RVV int8 dot-product kernel invocations in this process.

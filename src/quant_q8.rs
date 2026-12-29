@@ -2198,6 +2198,143 @@ fn dot_q8_0_q8_0_4row_v256(
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]
 #[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row x 4-token Q8_0 RVV kernel loads each weight and activation block once"
+)]
+pub(crate) fn dot_q8_0_q8_0_4row_4tok_v256(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_all: &[BlockQ8_0],
+    m_start: usize,
+    b_per_row: usize,
+) -> [[f32; 4]; 4] {
+    if crate::ime::vlen_bytes() < 32 {
+        let mut out = [[0.0_f32; 4]; 4];
+        let rows = [r0, r1, r2, r3];
+        for (c, &w_row) in rows.iter().enumerate() {
+            let dots = dot_q8_0_q8_0_1row_4tok(w_row, x_all, m_start, b_per_row);
+            for (t, &d) in dots.iter().enumerate() {
+                out[t][c] = d;
+            }
+        }
+        return out;
+    }
+    let mut acc = [[0.0_f32; 4]; 4];
+    let mut dots = [0_i32; 16];
+    for b_idx in 0..b_per_row {
+        let off = b_idx * Q8_0_BLOCK_BYTES;
+        let dw = [
+            f16_to_f32_fast(u16::from_le_bytes([r0[off], r0[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r1[off], r1[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r2[off], r2[off + 1]])),
+            f16_to_f32_fast(u16::from_le_bytes([r3[off], r3[off + 1]])),
+        ];
+        if dw[0] == 0.0 && dw[1] == 0.0 && dw[2] == 0.0 && dw[3] == 0.0 {
+            continue;
+        }
+        let x0 = &x_all[m_start * b_per_row + b_idx];
+        let x1 = &x_all[(m_start + 1) * b_per_row + b_idx];
+        let x2 = &x_all[(m_start + 2) * b_per_row + b_idx];
+        let x3 = &x_all[(m_start + 3) * b_per_row + b_idx];
+        // SAFETY: `vlenb >= 32`, each `r*[off+2..]` and `x*.qs` holds 32 readable `i8` bytes,
+        // and `dots` holds 16 writable `i32` entries (`[tok][row]`).
+        unsafe {
+            core::arch::asm!(
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.v.i v0, 0",
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vle8.v v12, ({pw0})",
+                "vle8.v v13, ({pw1})",
+                "vle8.v v14, ({pw2})",
+                "vle8.v v15, ({pw3})",
+                "vle8.v v4,  ({px0})",
+                "vle8.v v5,  ({px1})",
+                "vle8.v v6,  ({px2})",
+                "vle8.v v7,  ({px3})",
+                // Token 0
+                "vwmul.vv v20, v12, v4", "vwmul.vv v22, v13, v4",
+                "vwmul.vv v24, v14, v4", "vwmul.vv v26, v15, v4",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 0({po})",
+                "vmv.x.s t0, v2", "sw t0, 4({po})",
+                "vmv.x.s t0, v3", "sw t0, 8({po})",
+                "vmv.x.s t0, v8", "sw t0, 12({po})",
+                // Token 1
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v5", "vwmul.vv v22, v13, v5",
+                "vwmul.vv v24, v14, v5", "vwmul.vv v26, v15, v5",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 16({po})",
+                "vmv.x.s t0, v2", "sw t0, 20({po})",
+                "vmv.x.s t0, v3", "sw t0, 24({po})",
+                "vmv.x.s t0, v8", "sw t0, 28({po})",
+                // Token 2
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v6", "vwmul.vv v22, v13, v6",
+                "vwmul.vv v24, v14, v6", "vwmul.vv v26, v15, v6",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 32({po})",
+                "vmv.x.s t0, v2", "sw t0, 36({po})",
+                "vmv.x.s t0, v3", "sw t0, 40({po})",
+                "vmv.x.s t0, v8", "sw t0, 44({po})",
+                // Token 3
+                "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                "vwmul.vv v20, v12, v7", "vwmul.vv v22, v13, v7",
+                "vwmul.vv v24, v14, v7", "vwmul.vv v26, v15, v7",
+                "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0",
+                "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                "vsetivli zero, 1, e32, m1, ta, ma",
+                "vmv.x.s t0, v1", "sw t0, 48({po})",
+                "vmv.x.s t0, v2", "sw t0, 52({po})",
+                "vmv.x.s t0, v3", "sw t0, 56({po})",
+                "vmv.x.s t0, v8", "sw t0, 60({po})",
+                pw0 = in(reg) r0[off + 2..].as_ptr(),
+                pw1 = in(reg) r1[off + 2..].as_ptr(),
+                pw2 = in(reg) r2[off + 2..].as_ptr(),
+                pw3 = in(reg) r3[off + 2..].as_ptr(),
+                px0 = in(reg) x0.qs.as_ptr(),
+                px1 = in(reg) x1.qs.as_ptr(),
+                px2 = in(reg) x2.qs.as_ptr(),
+                px3 = in(reg) x3.qs.as_ptr(),
+                po = in(reg) dots.as_mut_ptr(),
+                vl32 = in(reg) 32_usize,
+                out("t0") _,
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                options(nostack),
+            );
+        }
+        let xd = [x0.d, x1.d, x2.d, x3.d];
+        for (t, &xd_t) in xd.iter().enumerate() {
+            if xd_t == 0.0 {
+                continue;
+            }
+            for r in 0..4 {
+                acc[t][r] += i32_to_f32(dots[t * 4 + r]) * (dw[r] * xd_t);
+            }
+        }
+    }
+    acc
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
 pub(crate) fn dot_q8_0_q8_0_1row_4tok(
     w_row: &[u8],
     x_all: &[BlockQ8_0],
@@ -2648,6 +2785,54 @@ pub fn gemv_prequant_group_q8_0(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, raw_len) in &table[..n_specs] {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_end = (row_start + chunk_len) * stride_bytes;
+                    debug_assert!(byte_end <= raw_len);
+                    // SAFETY: Disjoint output ranges and live read-only weight slices per tile.
+                    let (out_chunk, raw_chunk) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_end - byte_start,
+                            ),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len);
+                    break;
+                }
+            }
+        });
+        return Ok(());
+    }
     for (out, raw, rows) in specs.iter_mut() {
         if *rows > 0 {
             eval_slice(out, raw, *rows);
@@ -2825,6 +3010,67 @@ pub fn gemv_prequant_group_q8k(
         if dispatched {
             return Ok(());
         }
+    }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+            QuantType::Q4_K_M,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                raw.len(),
+                strides[i],
+                *quant,
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, raw_len, stride_bytes, quant) in
+                &table[..n_specs]
+            {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_end = (row_start + chunk_len) * stride_bytes;
+                    debug_assert!(byte_end <= raw_len);
+                    // SAFETY: Disjoint output ranges and live read-only weight slices per tile.
+                    let (out_chunk, raw_chunk) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_end - byte_start,
+                            ),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len, quant, stride_bytes);
+                    break;
+                }
+            }
+        });
+        return Ok(());
     }
     for (i, (out, raw, rows, quant)) in specs.iter_mut().enumerate() {
         if *rows > 0 {
@@ -3020,6 +3266,25 @@ pub fn gemv_swiglu_pair_q8_0(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        ffn_act
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(tile, out_chunk)| {
+                let row_start = tile * chunk_rows;
+                let b0 = row_start * stride_bytes;
+                let b_len = out_chunk.len() * stride_bytes;
+                eval_chunk(
+                    out_chunk,
+                    &gate_raw[b0..b0 + b_len],
+                    &up_raw[b0..b0 + b_len],
+                );
+            });
+        return Ok(());
+    }
     eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
     Ok(())
 }
@@ -3198,6 +3463,25 @@ pub fn gemv_swiglu_pair_q8k(
             return Ok(());
         }
     }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        ffn_act
+            .par_chunks_mut(chunk_rows)
+            .enumerate()
+            .for_each(|(tile, out_chunk)| {
+                let row_start = tile * chunk_rows;
+                let b0 = row_start * stride_bytes;
+                let b_len = out_chunk.len() * stride_bytes;
+                eval_chunk(
+                    out_chunk,
+                    &gate_raw[b0..b0 + b_len],
+                    &up_raw[b0..b0 + b_len],
+                );
+            });
+        return Ok(());
+    }
     eval_chunk(ffn_act, &gate_raw[..need], &up_raw[..need]);
     Ok(())
 }
@@ -3348,6 +3632,61 @@ pub fn gemv_multi_input_q8_0_group(
         if dispatched {
             return Ok(());
         }
+    }
+    #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
+    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
+        let mut table = [(
+            0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize,
+        ); 4];
+        let mut tile_cursor = 0_usize;
+        for (i, (out, raw, rows, x_blocks)) in specs.iter_mut().enumerate() {
+            let n_tiles = (*rows).div_ceil(chunk_rows);
+            let stride = x_blocks.len().saturating_mul(blk_bytes);
+            table[i] = (
+                out.as_mut_ptr() as usize,
+                raw.as_ptr() as usize,
+                *rows,
+                tile_cursor,
+                n_tiles,
+                stride,
+                x_blocks.as_ptr() as usize,
+                x_blocks.len(),
+            );
+            tile_cursor += n_tiles;
+        }
+        let n_specs = specs.len();
+        (0..tile_cursor).into_par_iter().for_each(|global_tile| {
+            for &(out_addr, raw_addr, rows, t_start, t_count, stride_bytes, x_addr, x_len) in
+                &table[..n_specs]
+            {
+                if global_tile >= t_start && global_tile < t_start + t_count {
+                    let local_tile = global_tile - t_start;
+                    let row_start = local_tile * chunk_rows;
+                    let chunk_len = (rows - row_start).min(chunk_rows);
+                    let byte_start = row_start * stride_bytes;
+                    let byte_len = chunk_len * stride_bytes;
+                    // SAFETY: Disjoint output ranges and live read-only weight and Q8_0 slices.
+                    let (out_chunk, raw_chunk, x_slice) = unsafe {
+                        (
+                            core::slice::from_raw_parts_mut(
+                                (out_addr as *mut f32).add(row_start),
+                                chunk_len,
+                            ),
+                            core::slice::from_raw_parts(
+                                (raw_addr as *const u8).add(byte_start),
+                                byte_len,
+                            ),
+                            core::slice::from_raw_parts(x_addr as *const BlockQ8_0, x_len),
+                        )
+                    };
+                    eval_slice(out_chunk, raw_chunk, chunk_len, x_slice);
+                    break;
+                }
+            }
+        });
+        return Ok(());
     }
     for (out, raw, rows, x_blocks) in specs.iter_mut() {
         if *rows > 0 {
@@ -4523,6 +4862,201 @@ fn dot_q4_k_block_4x_v256(
             options(nostack),
         );
     }
+}
+
+#[cfg(all(target_arch = "riscv64", not(miri)))]
+#[inline]
+#[expect(
+    clippy::too_many_lines,
+    reason = "4-row x 4-token Q4_K RVV kernel cuts weight unpack and activation loads 4x"
+)]
+pub(crate) fn dot_q4_k_q8_k_4row_4tok_v256(
+    r0: &[u8],
+    r1: &[u8],
+    r2: &[u8],
+    r3: &[u8],
+    x_all: &[BlockQ8K],
+    m_start: usize,
+    b_per_row: usize,
+) -> [[f32; 4]; 4] {
+    if crate::ime::vlen_bytes() < 32 {
+        let mut out = [[0.0_f32; 4]; 4];
+        let rows = [r0, r1, r2, r3];
+        for (c, &w_row) in rows.iter().enumerate() {
+            let dots = dot_q4_k_q8_k_1row_4tok(w_row, x_all, m_start, b_per_row);
+            for (t, &d) in dots.iter().enumerate() {
+                out[t][c] = d;
+            }
+        }
+        return out;
+    }
+    let mut acc = [[0.0_f32; 4]; 4];
+    let rows_all = [r0, r1, r2, r3];
+    for b_idx in 0..b_per_row {
+        let off = b_idx * Q4_K_M_BLOCK_BYTES;
+        let mut d = [0.0_f32; 4];
+        let mut dmin = [0.0_f32; 4];
+        let mut scs = [[0_u8; 8]; 4];
+        let mut mins = [[0_u8; 8]; 4];
+        let mut w_ptrs = [core::ptr::null::<u8>(); 4];
+        let mut any_nz = false;
+        for r in 0..4 {
+            let wb = &rows_all[r][off..off + Q4_K_M_BLOCK_BYTES];
+            d[r] = f16_to_f32_fast(u16::from_le_bytes([wb[0], wb[1]]));
+            dmin[r] = f16_to_f32_fast(u16::from_le_bytes([wb[2], wb[3]]));
+            if d[r] != 0.0 || dmin[r] != 0.0 {
+                any_nz = true;
+            }
+            let (s, m) = unpack_q4_q5_k_scales_mins(&wb[4..16]);
+            scs[r] = s;
+            mins[r] = m;
+            w_ptrs[r] = wb[16..].as_ptr();
+        }
+        if !any_nz {
+            continue;
+        }
+        let x0 = &x_all[m_start * b_per_row + b_idx];
+        let x1 = &x_all[(m_start + 1) * b_per_row + b_idx];
+        let x2 = &x_all[(m_start + 2) * b_per_row + b_idx];
+        let x3 = &x_all[(m_start + 3) * b_per_row + b_idx];
+        let mut sumi = [[0_i32; 4]; 4]; // [row][tok]
+        let mut chunk_lo = [0_i32; 16]; // [row * 4 + tok]
+        let mut chunk_hi = [0_i32; 16]; // [row * 4 + tok]
+        for chunk in 0..4_usize {
+            let x_off = chunk * 64;
+            let q_off = chunk * 32;
+            // SAFETY: `vlenb >= 32`, each `w_ptrs[r][q_off..]` holds 32 readable bytes, and
+            // each `x*.qs[x_off..]` holds 64 readable `i8` bytes.
+            unsafe {
+                core::arch::asm!(
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.v.i v0, 0",
+                    // Load low 32 activations for 4 tokens into v4..v7
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "vle8.v v4, ({px0})",
+                    "vle8.v v5, ({px1})",
+                    "vle8.v v6, ({px2})",
+                    "vle8.v v7, ({px3})",
+                    // Row 0..3 low nibbles
+                    "ld t1, 0({pw})",  "add t1, t1, {qo}", "vle8.v v9, (t1)", "vand.vi v10, v9, 15",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 0({plo})",  "vmv.x.s t0, v2", "sw t0, 4({plo})",
+                    "vmv.x.s t0, v3", "sw t0, 8({plo})",  "vmv.x.s t0, v8", "sw t0, 12({plo})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "ld t1, 8({pw})",  "add t1, t1, {qo}", "vle8.v v11, (t1)", "vand.vi v10, v11, 15",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 16({plo})", "vmv.x.s t0, v2", "sw t0, 20({plo})",
+                    "vmv.x.s t0, v3", "sw t0, 24({plo})", "vmv.x.s t0, v8", "sw t0, 28({plo})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "ld t1, 16({pw})", "add t1, t1, {qo}", "vle8.v v12, (t1)", "vand.vi v10, v12, 15",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 32({plo})", "vmv.x.s t0, v2", "sw t0, 36({plo})",
+                    "vmv.x.s t0, v3", "sw t0, 40({plo})", "vmv.x.s t0, v8", "sw t0, 44({plo})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "ld t1, 24({pw})", "add t1, t1, {qo}", "vle8.v v13, (t1)", "vand.vi v10, v13, 15",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 48({plo})", "vmv.x.s t0, v2", "sw t0, 52({plo})",
+                    "vmv.x.s t0, v3", "sw t0, 56({plo})", "vmv.x.s t0, v8", "sw t0, 60({plo})",
+                    // Load high 32 activations into v4..v7; weight bytes already live in v9, v11, v12, v13
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "addi t1, {px0}, 32", "vle8.v v4, (t1)",
+                    "addi t1, {px1}, 32", "vle8.v v5, (t1)",
+                    "addi t1, {px2}, 32", "vle8.v v6, (t1)",
+                    "addi t1, {px3}, 32", "vle8.v v7, (t1)",
+                    "vsrl.vi v10, v9, 4",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 0({phi})",  "vmv.x.s t0, v2", "sw t0, 4({phi})",
+                    "vmv.x.s t0, v3", "sw t0, 8({phi})",  "vmv.x.s t0, v8", "sw t0, 12({phi})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "vsrl.vi v10, v11, 4",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 16({phi})", "vmv.x.s t0, v2", "sw t0, 20({phi})",
+                    "vmv.x.s t0, v3", "sw t0, 24({phi})", "vmv.x.s t0, v8", "sw t0, 28({phi})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "vsrl.vi v10, v12, 4",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 32({phi})", "vmv.x.s t0, v2", "sw t0, 36({phi})",
+                    "vmv.x.s t0, v3", "sw t0, 40({phi})", "vmv.x.s t0, v8", "sw t0, 44({phi})",
+                    "vsetvli zero, {vl32}, e8, m1, ta, ma",
+                    "vsrl.vi v10, v13, 4",
+                    "vwmul.vv v20, v10, v4", "vwmul.vv v22, v10, v5", "vwmul.vv v24, v10, v6", "vwmul.vv v26, v10, v7",
+                    "vsetvli zero, {vl32}, e16, m2, ta, ma",
+                    "vwredsum.vs v1, v20, v0", "vwredsum.vs v2, v22, v0", "vwredsum.vs v3, v24, v0", "vwredsum.vs v8, v26, v0",
+                    "vsetivli zero, 1, e32, m1, ta, ma",
+                    "vmv.x.s t0, v1", "sw t0, 48({phi})", "vmv.x.s t0, v2", "sw t0, 52({phi})",
+                    "vmv.x.s t0, v3", "sw t0, 56({phi})", "vmv.x.s t0, v8", "sw t0, 60({phi})",
+                    pw = in(reg) w_ptrs.as_ptr(),
+                    qo = in(reg) q_off,
+                    px0 = in(reg) x0.qs[x_off..].as_ptr(),
+                    px1 = in(reg) x1.qs[x_off..].as_ptr(),
+                    px2 = in(reg) x2.qs[x_off..].as_ptr(),
+                    px3 = in(reg) x3.qs[x_off..].as_ptr(),
+                    plo = in(reg) chunk_lo.as_mut_ptr(),
+                    phi = in(reg) chunk_hi.as_mut_ptr(),
+                    vl32 = in(reg) 32_usize,
+                    out("t0") _, out("t1") _,
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                    out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _,
+                    out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _,
+                    out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                    out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                    options(nostack),
+                );
+            }
+            let is = chunk * 2;
+            for r in 0..4 {
+                let s0 = i32::from(scs[r][is]);
+                let s1 = i32::from(scs[r][is + 1]);
+                for t in 0..4 {
+                    sumi[r][t] += s0 * chunk_lo[r * 4 + t] + s1 * chunk_hi[r * 4 + t];
+                }
+            }
+        }
+        let xs = [x0, x1, x2, x3];
+        let mut bsum32 = [[0_i32; 8]; 4];
+        for (t, xb) in xs.iter().enumerate() {
+            for (s, bs) in bsum32[t].iter_mut().zip(xb.bsums.chunks_exact(2)) {
+                *s = i32::from(bs[0]) + i32::from(bs[1]);
+            }
+        }
+        for (t, xb) in xs.iter().enumerate() {
+            if xb.d == 0.0 {
+                continue;
+            }
+            for r in 0..4 {
+                let mut sum_m = 0_i32;
+                if dmin[r] != 0.0 {
+                    for (&mn, &bs) in mins[r].iter().zip(bsum32[t].iter()) {
+                        sum_m += i32::from(mn) * bs;
+                    }
+                }
+                acc[t][r] +=
+                    (d[r] * xb.d) * i32_to_f32(sumi[r][t]) - (dmin[r] * xb.d) * i32_to_f32(sum_m);
+            }
+        }
+    }
+    acc
 }
 
 #[cfg(all(target_arch = "riscv64", not(miri)))]

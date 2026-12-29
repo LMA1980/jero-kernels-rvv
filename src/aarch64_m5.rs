@@ -1668,6 +1668,13 @@ kernel void jero_ffn_act_f32_to_f16(
     fn max_weight_cache_bytes() -> usize {
         static LIMIT: OnceLock<usize> = OnceLock::new();
         *LIMIT.get_or_init(|| {
+            if let Some(mib) = std::env::var("JERO_MPS_WEIGHT_CACHE_MIB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+            {
+                return mib.saturating_mul(1024 * 1024);
+            }
             let mut mem: u64 = 0;
             let mut len = size_of::<u64>();
             #[allow(clippy::items_after_statements)]
@@ -1691,12 +1698,9 @@ kernel void jero_ffn_act_f32_to_f16(
                 )
             };
             if rc == 0 && len == size_of::<u64>() && mem > 0 {
-                usize::try_from((mem.saturating_mul(5)) / 9)
+                usize::try_from(mem / 3)
                     .unwrap_or(DEFAULT_MAX_WEIGHT_CACHE_BYTES)
-                    .clamp(
-                        1024 * 1024 * 1024,
-                        13 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
-                    )
+                    .clamp(4 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024)
             } else {
                 DEFAULT_MAX_WEIGHT_CACHE_BYTES
             }
@@ -1712,12 +1716,36 @@ kernel void jero_ffn_act_f32_to_f16(
 
     #[derive(Clone, Copy, Hash, PartialEq, Eq)]
     struct WeightCacheKey {
-        ptr: usize,
+        hash_lo: u64,
+        hash_hi: u64,
         len: usize,
         quant_tag: u8,
         n: usize,
         k: usize,
-        sample_hash: u64,
+    }
+
+    impl WeightCacheKey {
+        fn from_bytes(bytes: &[u8], quant_tag: u8, n: usize, k: usize, salt: u64) -> Self {
+            let (hash_lo, hash_hi) = fnv128_weight_bytes(bytes);
+            Self {
+                hash_lo,
+                hash_hi: hash_hi ^ salt,
+                len: bytes.len(),
+                quant_tag,
+                n,
+                k,
+            }
+        }
+    }
+
+    fn clear_weight_cache(eng: &MpsEngine, sc: &mut MpsScratch) {
+        for (_, entry) in sc.cache.drain() {
+            // SAFETY: Every cached entry holds a retained shared MTLBuffer owned by `sc.cache`.
+            unsafe {
+                release_obj(eng.sel_release.0, entry.buf.0);
+            }
+        }
+        sc.cache_bytes = 0;
     }
 
     struct CachedWeightBuf {
@@ -2106,24 +2134,33 @@ kernel void jero_ffn_act_f32_to_f16(
             .as_ref()
     }
 
-    fn fnv_sample_bytes(bytes: &[u8]) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (bytes.len() as u64);
+    fn fnv128_weight_bytes(bytes: &[u8]) -> (u64, u64) {
+        const P0: u64 = 0x0100_0000_01b3;
+        const P1: u64 = 0x9e37_79b9_7f4a_7c15;
         let len = bytes.len();
-        if len <= 64 {
+        let mut h0 = 0xcbf2_9ce4_8422_2325_u64 ^ (len as u64);
+        let mut h1 = 0x8422_2325_cbf2_9ce4_u64 ^ ((len as u64).rotate_left(17));
+        if len <= 256 {
             for &b in bytes {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
+                h0 = (h0 ^ u64::from(b)).wrapping_mul(P0);
+                h1 = (h1 ^ u64::from(b)).rotate_left(7).wrapping_mul(P1);
             }
-            return h;
+            return (h0, h1);
         }
+        let mix_slice = |sl: &[u8], a: &mut u64, b: &mut u64| {
+            for ch in sl.chunks_exact(8) {
+                let w =
+                    u64::from_le_bytes([ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7]]);
+                *a = (*a ^ w).wrapping_mul(P0);
+                *b = (*b ^ w.rotate_left(23)).wrapping_mul(P1);
+            }
+        };
+        mix_slice(&bytes[..128], &mut h0, &mut h1);
+        mix_slice(&bytes[len - 128..], &mut h0, &mut h1);
         let max_off = len - 8;
-        for idx in 0..8_usize {
-            let off = if idx == 7 {
-                max_off
-            } else {
-                (max_off * idx) / 7
-            };
-            let word = u64::from_le_bytes([
+        for idx in 0..64_usize {
+            let off = (max_off * idx) / 63;
+            let w = u64::from_le_bytes([
                 bytes[off],
                 bytes[off + 1],
                 bytes[off + 2],
@@ -2133,10 +2170,10 @@ kernel void jero_ffn_act_f32_to_f16(
                 bytes[off + 6],
                 bytes[off + 7],
             ]);
-            h ^= word;
-            h = h.wrapping_mul(0x0100_0000_01b3);
+            h0 = (h0 ^ w).wrapping_mul(P0);
+            h1 = (h1 ^ w.rotate_left(13)).wrapping_mul(P1);
         }
-        h
+        (h0, h1)
     }
 
     fn ensure_buf(
@@ -2609,14 +2646,7 @@ kernel void jero_ffn_act_f32_to_f16(
         let b_raw_bytes = unsafe {
             core::slice::from_raw_parts(b_nk.as_ptr().cast::<u8>(), n * k * size_of::<f32>())
         };
-        let key = WeightCacheKey {
-            ptr: b_nk.as_ptr() as usize,
-            len: b_raw_bytes.len(),
-            quant_tag: 0xF0,
-            n,
-            k,
-            sample_hash: fnv_sample_bytes(b_raw_bytes),
-        };
+        let key = WeightCacheKey::from_bytes(b_raw_bytes, 0xF0, n, k, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -2693,12 +2723,12 @@ kernel void jero_ffn_act_f32_to_f16(
             return false;
         };
         let key = WeightCacheKey {
-            ptr: cache_ptr,
+            hash_lo: cache_ptr as u64,
+            hash_hi: cache_sig,
             len: nk_elems.saturating_mul(2),
             quant_tag,
             n,
             k,
-            sample_hash: cache_sig,
         };
         let mut sc_guard = eng
             .scratch
@@ -2777,14 +2807,13 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key = WeightCacheKey {
-            ptr: raw_bytes.as_ptr() as usize,
-            len: raw_bytes.len(),
-            quant_tag: quant as u8,
+        let key = WeightCacheKey::from_bytes(
+            raw_bytes,
+            quant as u8,
             n,
             k,
-            sample_hash: fnv_sample_bytes(raw_bytes) ^ u64::from(i2_s_scale.to_bits()),
-        };
+            u64::from(i2_s_scale.to_bits()),
+        );
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -2793,8 +2822,12 @@ kernel void jero_ffn_act_f32_to_f16(
         let cached_hit = b_bytes <= MAX_SINGLE_CACHED_WEIGHT_BYTES && sc.cache.contains_key(&key);
         let can_insert = b_bytes <= MAX_SINGLE_CACHED_WEIGHT_BYTES
             && sc.cache_bytes.saturating_add(b_bytes) <= max_weight_cache_bytes();
-        if !cached_hit && !can_insert && !allow_uncached {
-            return false;
+        if !cached_hit && !can_insert {
+            if b_bytes <= MAX_SINGLE_CACHED_WEIGHT_BYTES && b_bytes <= max_weight_cache_bytes() {
+                clear_weight_cache(eng, sc);
+            } else if !allow_uncached {
+                return false;
+            }
         }
         let Some(a_buf) = ensure_buf(eng, &mut sc.a_buf, &mut sc.a_cap, a_bytes) else {
             return false;
@@ -2897,14 +2930,7 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key = WeightCacheKey {
-            ptr: raw_bytes.as_ptr() as usize,
-            len: raw_b_bytes,
-            quant_tag: 0xE4,
-            n,
-            k,
-            sample_hash: fnv_sample_bytes(&raw_bytes[..raw_b_bytes]),
-        };
+        let key = WeightCacheKey::from_bytes(&raw_bytes[..raw_b_bytes], 0xE4, n, k, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -2915,7 +2941,13 @@ kernel void jero_ffn_act_f32_to_f16(
         let can_insert = raw_b_bytes <= MAX_SINGLE_CACHED_WEIGHT_BYTES
             && sc.cache_bytes.saturating_add(raw_b_bytes) <= max_weight_cache_bytes();
         if !cached_hit && !can_insert {
-            return false;
+            if raw_b_bytes <= MAX_SINGLE_CACHED_WEIGHT_BYTES
+                && raw_b_bytes <= max_weight_cache_bytes()
+            {
+                clear_weight_cache(eng, sc);
+            } else {
+                return false;
+            }
         }
         let Some(a_buf) = ensure_buf(eng, &mut sc.a_buf, &mut sc.a_cap, a_bytes) else {
             return false;
@@ -3151,13 +3183,14 @@ kernel void jero_ffn_act_f32_to_f16(
         // Require every weight matrix in the group to fit in `sc.cache` so all `b_buf`s stay live.
         let mut b_bufs = [core::ptr::null_mut::<c_void>(); 4];
         let mut needed_extra = 0_usize;
+        let mut all_group_bytes = 0_usize;
         let mut keys = [WeightCacheKey {
-            ptr: 0,
+            hash_lo: 0,
+            hash_hi: 0,
             len: 0,
             quant_tag: 0,
             n: 0,
             k: 0,
-            sample_hash: 0,
         }; 4];
         for (i, (view, _)) in specs.iter().enumerate() {
             let n = meta[i].0;
@@ -3168,21 +3201,19 @@ kernel void jero_ffn_act_f32_to_f16(
             if b_bytes > MAX_SINGLE_CACHED_WEIGHT_BYTES {
                 return false;
             }
-            let key = WeightCacheKey {
-                ptr: raw.as_ptr() as usize,
-                len: raw.len(),
-                quant_tag: view.quant() as u8,
-                n,
-                k,
-                sample_hash: fnv_sample_bytes(raw),
-            };
+            all_group_bytes = all_group_bytes.saturating_add(b_bytes);
+            let key = WeightCacheKey::from_bytes(raw, view.quant() as u8, n, k, 0);
             keys[i] = key;
             if !sc.cache.contains_key(&key) {
                 needed_extra = needed_extra.saturating_add(b_bytes);
             }
         }
         if sc.cache_bytes.saturating_add(needed_extra) > max_weight_cache_bytes() {
-            return false;
+            if all_group_bytes <= max_weight_cache_bytes() {
+                clear_weight_cache(eng, sc);
+            } else {
+                return false;
+            }
         }
         let Some(a_buf) = ensure_buf(eng, &mut sc.a_buf, &mut sc.a_cap, a_bytes) else {
             return false;
@@ -3289,14 +3320,7 @@ kernel void jero_ffn_act_f32_to_f16(
         // SAFETY: `&[f32]` is readable as raw bytes for fingerprinting and copy.
         let raw_bytes =
             unsafe { core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), len_bytes) };
-        let key = WeightCacheKey {
-            ptr: src.as_ptr() as usize,
-            len: len_bytes,
-            quant_tag: tag,
-            n: src.len(),
-            k: 1,
-            sample_hash: fnv_sample_bytes(raw_bytes),
-        };
+        let key = WeightCacheKey::from_bytes(raw_bytes, tag, src.len(), 1, 0);
         if let Some(entry) = sc.cache.get(&key) {
             return Some(entry.buf.0);
         }
@@ -3336,14 +3360,7 @@ kernel void jero_ffn_act_f32_to_f16(
         }
         // SAFETY: `&[f32]` covers `len_bytes` readable bytes.
         let b_raw = unsafe { core::slice::from_raw_parts(b_nk.as_ptr().cast::<u8>(), len_bytes) };
-        let key = WeightCacheKey {
-            ptr: b_nk.as_ptr() as usize,
-            len: len_bytes,
-            quant_tag: 0xF0,
-            n,
-            k,
-            sample_hash: fnv_sample_bytes(b_raw),
-        };
+        let key = WeightCacheKey::from_bytes(b_raw, 0xF0, n, k, 0);
         if let Some(entry) = sc.cache.get(&key) {
             return Some(entry.buf.0);
         }
@@ -4500,22 +4517,10 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key_gu = WeightCacheKey {
-            ptr: fused_gu_raw.as_ptr() as usize,
-            len: fused_gu_raw.len(),
-            quant_tag: fused_gu_quant as u8,
-            n: gu_n,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(fused_gu_raw),
-        };
-        let key_wd = WeightCacheKey {
-            ptr: wdown_raw.as_ptr() as usize,
-            len: wdown_raw.len(),
-            quant_tag: wdown_quant as u8,
-            n: hidden_dim,
-            k: ffn_dim,
-            sample_hash: fnv_sample_bytes(wdown_raw),
-        };
+        let key_gu =
+            WeightCacheKey::from_bytes(fused_gu_raw, fused_gu_quant as u8, gu_n, hidden_dim, 0);
+        let key_wd =
+            WeightCacheKey::from_bytes(wdown_raw, wdown_quant as u8, hidden_dim, ffn_dim, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -4857,30 +4862,9 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key_g = WeightCacheKey {
-            ptr: g_raw.as_ptr() as usize,
-            len: g_raw.len(),
-            quant_tag: gq as u8,
-            n: ffn_dim,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(g_raw),
-        };
-        let key_u = WeightCacheKey {
-            ptr: u_raw.as_ptr() as usize,
-            len: u_raw.len(),
-            quant_tag: uq as u8,
-            n: ffn_dim,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(u_raw),
-        };
-        let key_d = WeightCacheKey {
-            ptr: d_raw.as_ptr() as usize,
-            len: d_raw.len(),
-            quant_tag: dq as u8,
-            n: hidden_dim,
-            k: ffn_dim,
-            sample_hash: fnv_sample_bytes(d_raw),
-        };
+        let key_g = WeightCacheKey::from_bytes(g_raw, gq as u8, ffn_dim, hidden_dim, 0);
+        let key_u = WeightCacheKey::from_bytes(u_raw, uq as u8, ffn_dim, hidden_dim, 0);
+        let key_d = WeightCacheKey::from_bytes(d_raw, dq as u8, hidden_dim, ffn_dim, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -5218,30 +5202,9 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key_g = WeightCacheKey {
-            ptr: g_raw.as_ptr() as usize,
-            len: g_raw.len(),
-            quant_tag: gq as u8,
-            n: ffn_dim,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(g_raw),
-        };
-        let key_u = WeightCacheKey {
-            ptr: u_raw.as_ptr() as usize,
-            len: u_raw.len(),
-            quant_tag: uq as u8,
-            n: ffn_dim,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(u_raw),
-        };
-        let key_d = WeightCacheKey {
-            ptr: d_raw.as_ptr() as usize,
-            len: d_raw.len(),
-            quant_tag: dq as u8,
-            n: hidden_dim,
-            k: ffn_dim,
-            sample_hash: fnv_sample_bytes(d_raw),
-        };
+        let key_g = WeightCacheKey::from_bytes(g_raw, gq as u8, ffn_dim, hidden_dim, 0);
+        let key_u = WeightCacheKey::from_bytes(u_raw, uq as u8, ffn_dim, hidden_dim, 0);
+        let key_d = WeightCacheKey::from_bytes(d_raw, dq as u8, hidden_dim, ffn_dim, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -5548,22 +5511,8 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key_k = WeightCacheKey {
-            ptr: k_raw.as_ptr() as usize,
-            len: k_raw.len(),
-            quant_tag: kq as u8,
-            n: ffn_dim,
-            k: hidden_dim,
-            sample_hash: fnv_sample_bytes(k_raw),
-        };
-        let key_v = WeightCacheKey {
-            ptr: v_raw.as_ptr() as usize,
-            len: v_raw.len(),
-            quant_tag: vq as u8,
-            n: hidden_dim,
-            k: ffn_dim,
-            sample_hash: fnv_sample_bytes(v_raw),
-        };
+        let key_k = WeightCacheKey::from_bytes(k_raw, kq as u8, ffn_dim, hidden_dim, 0);
+        let key_v = WeightCacheKey::from_bytes(v_raw, vq as u8, hidden_dim, ffn_dim, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -5813,14 +5762,7 @@ kernel void jero_ffn_act_f32_to_f16(
         ) else {
             return false;
         };
-        let key_w = WeightCacheKey {
-            ptr: wo_raw.as_ptr() as usize,
-            len: wo_raw.len(),
-            quant_tag: wo_quant as u8,
-            n: hidden_dim,
-            k: q_dim,
-            sample_hash: fnv_sample_bytes(wo_raw),
-        };
+        let key_w = WeightCacheKey::from_bytes(wo_raw, wo_quant as u8, hidden_dim, q_dim, 0);
         let mut sc_guard = eng
             .scratch
             .lock()
@@ -9829,8 +9771,22 @@ unsafe fn dot_q4_0_q8_0_4row_sdot_fp16(
         let p1 = r1.as_ptr();
         let p2 = r2.as_ptr();
         let p3 = r3.as_ptr();
+        let n_blks = x_blocks.len();
         let mut off = 0_usize;
-        for xb in x_blocks {
+        for (blk_idx, xb) in x_blocks.iter().enumerate() {
+            if blk_idx + 4 < n_blks {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #72]",
+                    "prfm pldl1keep, [{p1}, #72]",
+                    "prfm pldl1keep, [{p2}, #72]",
+                    "prfm pldl1keep, [{p3}, #72]",
+                    p0 = in(reg) p0.add(off),
+                    p1 = in(reg) p1.add(off),
+                    p2 = in(reg) p2.add(off),
+                    p3 = in(reg) p3.add(off),
+                    options(nostack, preserves_flags),
+                );
+            }
             if xb.d == 0.0 {
                 off += Q4_0_BLOCK_BYTES;
                 continue;
@@ -12122,22 +12078,33 @@ unsafe fn dot_tq2_0_q8_k_4row_sdot_fp16(
     // SAFETY: Caller passes rows sized to `x_blocks.len() * TQ2_0_BLOCK_BYTES` and `fp16` is active.
     unsafe {
         let mask2 = vdupq_n_u8(0x03);
-        let one = vdupq_n_s8(1);
-        let mut vacc0 = vdupq_n_f32(0.0);
-        let mut vacc1 = vdupq_n_f32(0.0);
-        let mut vacc2 = vdupq_n_f32(0.0);
-        let mut vacc3 = vdupq_n_f32(0.0);
+        let mut vacc = vdupq_n_f32(0.0);
         let p0 = r0.as_ptr();
         let p1 = r1.as_ptr();
         let p2 = r2.as_ptr();
         let p3 = r3.as_ptr();
+        let n_blks = x_blocks.len();
         let mut off = 0_usize;
-        for xb in x_blocks {
+        for (blk_idx, xb) in x_blocks.iter().enumerate() {
+            if blk_idx + 3 < n_blks {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #198]",
+                    "prfm pldl1keep, [{p1}, #198]",
+                    "prfm pldl1keep, [{p2}, #198]",
+                    "prfm pldl1keep, [{p3}, #198]",
+                    p0 = in(reg) p0.add(off),
+                    p1 = in(reg) p1.add(off),
+                    p2 = in(reg) p2.add(off),
+                    p3 = in(reg) p3.add(off),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xd = xb.d;
             if xd == 0.0 {
                 off += TQ2_0_BLOCK_BYTES;
                 continue;
             }
+            let x_sum: i32 = xb.bsums.iter().map(|&b| i32::from(b)).sum();
             let w0p = p0.add(off);
             let w1p = p1.add(off);
             let w2p = p2.add(off);
@@ -12156,131 +12123,70 @@ unsafe fn dot_tq2_0_q8_k_4row_sdot_fp16(
                     let x3 = vld1q_s8(xp.add(96));
                     let jh = j + half;
                     let q0 = vld1q_u8(w0p.add(jh));
+                    a0 = sdot_i8x16(a0, vreinterpretq_s8_u8(vandq_u8(q0, mask2)), x0);
                     a0 = sdot_i8x16(
                         a0,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q0, mask2)), one),
-                        x0,
-                    );
-                    a0 = sdot_i8x16(
-                        a0,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q0), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q0), mask2)),
                         x1,
                     );
                     a0 = sdot_i8x16(
                         a0,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q0), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q0), mask2)),
                         x2,
                     );
-                    a0 = sdot_i8x16(
-                        a0,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q0)), one),
-                        x3,
-                    );
+                    a0 = sdot_i8x16(a0, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q0)), x3);
                     let q1 = vld1q_u8(w1p.add(jh));
+                    a1 = sdot_i8x16(a1, vreinterpretq_s8_u8(vandq_u8(q1, mask2)), x0);
                     a1 = sdot_i8x16(
                         a1,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q1, mask2)), one),
-                        x0,
-                    );
-                    a1 = sdot_i8x16(
-                        a1,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q1), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q1), mask2)),
                         x1,
                     );
                     a1 = sdot_i8x16(
                         a1,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q1), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q1), mask2)),
                         x2,
                     );
-                    a1 = sdot_i8x16(
-                        a1,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q1)), one),
-                        x3,
-                    );
+                    a1 = sdot_i8x16(a1, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q1)), x3);
                     let q2 = vld1q_u8(w2p.add(jh));
+                    a2 = sdot_i8x16(a2, vreinterpretq_s8_u8(vandq_u8(q2, mask2)), x0);
                     a2 = sdot_i8x16(
                         a2,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q2, mask2)), one),
-                        x0,
-                    );
-                    a2 = sdot_i8x16(
-                        a2,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q2), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q2), mask2)),
                         x1,
                     );
                     a2 = sdot_i8x16(
                         a2,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q2), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q2), mask2)),
                         x2,
                     );
-                    a2 = sdot_i8x16(
-                        a2,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q2)), one),
-                        x3,
-                    );
+                    a2 = sdot_i8x16(a2, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q2)), x3);
                     let q3 = vld1q_u8(w3p.add(jh));
+                    a3 = sdot_i8x16(a3, vreinterpretq_s8_u8(vandq_u8(q3, mask2)), x0);
                     a3 = sdot_i8x16(
                         a3,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q3, mask2)), one),
-                        x0,
-                    );
-                    a3 = sdot_i8x16(
-                        a3,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q3), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q3), mask2)),
                         x1,
                     );
                     a3 = sdot_i8x16(
                         a3,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q3), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q3), mask2)),
                         x2,
                     );
-                    a3 = sdot_i8x16(
-                        a3,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q3)), one),
-                        x3,
-                    );
+                    a3 = sdot_i8x16(a3, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q3)), x3);
                 }
             }
+            let si_v = vsubq_s32(hsum4_s32x4(a0, a1, a2, a3), vdupq_n_s32(x_sum));
             let dv = vmulq_n_f32(
                 f16x4_from_ptr_scales(w0p.add(64), w1p.add(64), w2p.add(64), w3p.add(64)),
                 xd,
             );
-            vacc0 = vfmaq_laneq_f32::<0>(vacc0, vcvtq_f32_s32(a0), dv);
-            vacc1 = vfmaq_laneq_f32::<1>(vacc1, vcvtq_f32_s32(a1), dv);
-            vacc2 = vfmaq_laneq_f32::<2>(vacc2, vcvtq_f32_s32(a2), dv);
-            vacc3 = vfmaq_laneq_f32::<3>(vacc3, vcvtq_f32_s32(a3), dv);
+            vacc = vfmaq_f32(vacc, dv, vcvtq_f32_s32(si_v));
             off += TQ2_0_BLOCK_BYTES;
         }
-        [
-            vaddvq_f32(vacc0),
-            vaddvq_f32(vacc1),
-            vaddvq_f32(vacc2),
-            vaddvq_f32(vacc3),
-        ]
+        let mut out = [0.0_f32; 4];
+        vst1q_f32(out.as_mut_ptr(), vacc);
+        out
     }
 }
 
@@ -12297,22 +12203,33 @@ unsafe fn dot_tq2_0_q8_k_4row_sdot(
     // SAFETY: Caller passes rows sized to `x_blocks.len() * TQ2_0_BLOCK_BYTES`.
     unsafe {
         let mask2 = vdupq_n_u8(0x03);
-        let one = vdupq_n_s8(1);
-        let mut vacc0 = vdupq_n_f32(0.0);
-        let mut vacc1 = vdupq_n_f32(0.0);
-        let mut vacc2 = vdupq_n_f32(0.0);
-        let mut vacc3 = vdupq_n_f32(0.0);
+        let mut vacc = vdupq_n_f32(0.0);
         let p0 = r0.as_ptr();
         let p1 = r1.as_ptr();
         let p2 = r2.as_ptr();
         let p3 = r3.as_ptr();
+        let n_blks = x_blocks.len();
         let mut off = 0_usize;
-        for xb in x_blocks {
+        for (blk_idx, xb) in x_blocks.iter().enumerate() {
+            if blk_idx + 3 < n_blks {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #198]",
+                    "prfm pldl1keep, [{p1}, #198]",
+                    "prfm pldl1keep, [{p2}, #198]",
+                    "prfm pldl1keep, [{p3}, #198]",
+                    p0 = in(reg) p0.add(off),
+                    p1 = in(reg) p1.add(off),
+                    p2 = in(reg) p2.add(off),
+                    p3 = in(reg) p3.add(off),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xd = xb.d;
             if xd == 0.0 {
                 off += TQ2_0_BLOCK_BYTES;
                 continue;
             }
+            let x_sum: i32 = xb.bsums.iter().map(|&b| i32::from(b)).sum();
             let w0p = p0.add(off);
             let w1p = p1.add(off);
             let w2p = p2.add(off);
@@ -12331,131 +12248,75 @@ unsafe fn dot_tq2_0_q8_k_4row_sdot(
                     let x3 = vld1q_s8(xp.add(96));
                     let jh = j + half;
                     let q0 = vld1q_u8(w0p.add(jh));
+                    a0 = sdot_i8x16(a0, vreinterpretq_s8_u8(vandq_u8(q0, mask2)), x0);
                     a0 = sdot_i8x16(
                         a0,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q0, mask2)), one),
-                        x0,
-                    );
-                    a0 = sdot_i8x16(
-                        a0,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q0), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q0), mask2)),
                         x1,
                     );
                     a0 = sdot_i8x16(
                         a0,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q0), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q0), mask2)),
                         x2,
                     );
-                    a0 = sdot_i8x16(
-                        a0,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q0)), one),
-                        x3,
-                    );
+                    a0 = sdot_i8x16(a0, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q0)), x3);
                     let q1 = vld1q_u8(w1p.add(jh));
+                    a1 = sdot_i8x16(a1, vreinterpretq_s8_u8(vandq_u8(q1, mask2)), x0);
                     a1 = sdot_i8x16(
                         a1,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q1, mask2)), one),
-                        x0,
-                    );
-                    a1 = sdot_i8x16(
-                        a1,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q1), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q1), mask2)),
                         x1,
                     );
                     a1 = sdot_i8x16(
                         a1,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q1), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q1), mask2)),
                         x2,
                     );
-                    a1 = sdot_i8x16(
-                        a1,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q1)), one),
-                        x3,
-                    );
+                    a1 = sdot_i8x16(a1, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q1)), x3);
                     let q2 = vld1q_u8(w2p.add(jh));
+                    a2 = sdot_i8x16(a2, vreinterpretq_s8_u8(vandq_u8(q2, mask2)), x0);
                     a2 = sdot_i8x16(
                         a2,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q2, mask2)), one),
-                        x0,
-                    );
-                    a2 = sdot_i8x16(
-                        a2,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q2), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q2), mask2)),
                         x1,
                     );
                     a2 = sdot_i8x16(
                         a2,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q2), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q2), mask2)),
                         x2,
                     );
-                    a2 = sdot_i8x16(
-                        a2,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q2)), one),
-                        x3,
-                    );
+                    a2 = sdot_i8x16(a2, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q2)), x3);
                     let q3 = vld1q_u8(w3p.add(jh));
+                    a3 = sdot_i8x16(a3, vreinterpretq_s8_u8(vandq_u8(q3, mask2)), x0);
                     a3 = sdot_i8x16(
                         a3,
-                        vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q3, mask2)), one),
-                        x0,
-                    );
-                    a3 = sdot_i8x16(
-                        a3,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q3), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<2>(q3), mask2)),
                         x1,
                     );
                     a3 = sdot_i8x16(
                         a3,
-                        vsubq_s8(
-                            vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q3), mask2)),
-                            one,
-                        ),
+                        vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8::<4>(q3), mask2)),
                         x2,
                     );
-                    a3 = sdot_i8x16(
-                        a3,
-                        vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<6>(q3)), one),
-                        x3,
-                    );
+                    a3 = sdot_i8x16(a3, vreinterpretq_s8_u8(vshrq_n_u8::<6>(q3)), x3);
                 }
             }
-            let d0 = f16_to_f32_finite_fast(u16::from_le_bytes([*w0p.add(64), *w0p.add(65)])) * xd;
-            let d1 = f16_to_f32_finite_fast(u16::from_le_bytes([*w1p.add(64), *w1p.add(65)])) * xd;
-            let d2 = f16_to_f32_finite_fast(u16::from_le_bytes([*w2p.add(64), *w2p.add(65)])) * xd;
-            let d3 = f16_to_f32_finite_fast(u16::from_le_bytes([*w3p.add(64), *w3p.add(65)])) * xd;
-            vacc0 = vfmaq_n_f32(vacc0, vcvtq_f32_s32(a0), d0);
-            vacc1 = vfmaq_n_f32(vacc1, vcvtq_f32_s32(a1), d1);
-            vacc2 = vfmaq_n_f32(vacc2, vcvtq_f32_s32(a2), d2);
-            vacc3 = vfmaq_n_f32(vacc3, vcvtq_f32_s32(a3), d3);
+            let si_v = vsubq_s32(hsum4_s32x4(a0, a1, a2, a3), vdupq_n_s32(x_sum));
+            let dv = vld1q_f32(
+                [
+                    f16_to_f32_finite_fast(u16::from_le_bytes([*w0p.add(64), *w0p.add(65)])) * xd,
+                    f16_to_f32_finite_fast(u16::from_le_bytes([*w1p.add(64), *w1p.add(65)])) * xd,
+                    f16_to_f32_finite_fast(u16::from_le_bytes([*w2p.add(64), *w2p.add(65)])) * xd,
+                    f16_to_f32_finite_fast(u16::from_le_bytes([*w3p.add(64), *w3p.add(65)])) * xd,
+                ]
+                .as_ptr(),
+            );
+            vacc = vfmaq_f32(vacc, dv, vcvtq_f32_s32(si_v));
             off += TQ2_0_BLOCK_BYTES;
         }
-        [
-            vaddvq_f32(vacc0),
-            vaddvq_f32(vacc1),
-            vaddvq_f32(vacc2),
-            vaddvq_f32(vacc3),
-        ]
+        let mut out = [0.0_f32; 4];
+        vst1q_f32(out.as_mut_ptr(), vacc);
+        out
     }
 }
 
@@ -12643,6 +12504,19 @@ unsafe fn dot_f16_4row_fp16(
         let px = x.as_ptr();
         let mut i = 0_usize;
         while i + 8 <= cols {
+            if i + 128 <= cols {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #256]",
+                    "prfm pldl1keep, [{p1}, #256]",
+                    "prfm pldl1keep, [{p2}, #256]",
+                    "prfm pldl1keep, [{p3}, #256]",
+                    p0 = in(reg) p0.add(i * 2),
+                    p1 = in(reg) p1.add(i * 2),
+                    p2 = in(reg) p2.add(i * 2),
+                    p3 = in(reg) p3.add(i * 2),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xlo = vld1q_f32(px.add(i));
             let xhi = vld1q_f32(px.add(i + 4));
             let h0 = vreinterpretq_u16_u8(vld1q_u8(p0.add(i * 2)));
@@ -12734,6 +12608,27 @@ unsafe fn dot_f16_8row_fp16(rows: [&[u8]; 8], x: &[f32], cols: usize) -> [f32; 8
         let px = x.as_ptr();
         let mut i = 0_usize;
         while i + 8 <= cols {
+            if i + 128 <= cols {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #256]",
+                    "prfm pldl1keep, [{p1}, #256]",
+                    "prfm pldl1keep, [{p2}, #256]",
+                    "prfm pldl1keep, [{p3}, #256]",
+                    "prfm pldl1keep, [{p4}, #256]",
+                    "prfm pldl1keep, [{p5}, #256]",
+                    "prfm pldl1keep, [{p6}, #256]",
+                    "prfm pldl1keep, [{p7}, #256]",
+                    p0 = in(reg) ptrs[0].add(i * 2),
+                    p1 = in(reg) ptrs[1].add(i * 2),
+                    p2 = in(reg) ptrs[2].add(i * 2),
+                    p3 = in(reg) ptrs[3].add(i * 2),
+                    p4 = in(reg) ptrs[4].add(i * 2),
+                    p5 = in(reg) ptrs[5].add(i * 2),
+                    p6 = in(reg) ptrs[6].add(i * 2),
+                    p7 = in(reg) ptrs[7].add(i * 2),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xlo = vld1q_f32(px.add(i));
             let xhi = vld1q_f32(px.add(i + 4));
             let byte_off = i * 2;
@@ -12785,6 +12680,27 @@ pub fn dot_bf16_8row_neon(rows: [&[u8]; 8], x: &[f32]) -> [f32; 8] {
         let px = x.as_ptr();
         let mut i = 0_usize;
         while i + 8 <= cols {
+            if i + 128 <= cols {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #256]",
+                    "prfm pldl1keep, [{p1}, #256]",
+                    "prfm pldl1keep, [{p2}, #256]",
+                    "prfm pldl1keep, [{p3}, #256]",
+                    "prfm pldl1keep, [{p4}, #256]",
+                    "prfm pldl1keep, [{p5}, #256]",
+                    "prfm pldl1keep, [{p6}, #256]",
+                    "prfm pldl1keep, [{p7}, #256]",
+                    p0 = in(reg) ptrs[0].add(i * 2),
+                    p1 = in(reg) ptrs[1].add(i * 2),
+                    p2 = in(reg) ptrs[2].add(i * 2),
+                    p3 = in(reg) ptrs[3].add(i * 2),
+                    p4 = in(reg) ptrs[4].add(i * 2),
+                    p5 = in(reg) ptrs[5].add(i * 2),
+                    p6 = in(reg) ptrs[6].add(i * 2),
+                    p7 = in(reg) ptrs[7].add(i * 2),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xlo = vld1q_f32(px.add(i));
             let xhi = vld1q_f32(px.add(i + 4));
             let byte_off = i * 2;
@@ -12852,6 +12768,19 @@ pub fn dot_bf16_4row_neon(r0: &[u8], r1: &[u8], r2: &[u8], r3: &[u8], x: &[f32])
         let px = x.as_ptr();
         let mut i = 0_usize;
         while i + 8 <= cols {
+            if i + 128 <= cols {
+                core::arch::asm!(
+                    "prfm pldl1keep, [{p0}, #256]",
+                    "prfm pldl1keep, [{p1}, #256]",
+                    "prfm pldl1keep, [{p2}, #256]",
+                    "prfm pldl1keep, [{p3}, #256]",
+                    p0 = in(reg) p0.add(i * 2),
+                    p1 = in(reg) p1.add(i * 2),
+                    p2 = in(reg) p2.add(i * 2),
+                    p3 = in(reg) p3.add(i * 2),
+                    options(nostack, preserves_flags),
+                );
+            }
             let xlo = vld1q_f32(px.add(i));
             let xhi = vld1q_f32(px.add(i + 4));
             let h0 = vreinterpretq_u16_u8(vld1q_u8(p0.add(i * 2)));
