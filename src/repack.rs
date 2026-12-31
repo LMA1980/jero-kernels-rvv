@@ -1188,12 +1188,19 @@ fn unpack_k4_scales_mins(scales_12: &[u8]) -> ([u8; 8], [u8; 8]) {
     (sc, m)
 }
 
+fn trim_trailing_singleton_dims(mut shape: &[usize]) -> &[usize] {
+    while shape.len() > 2 && shape.last() == Some(&1) {
+        shape = &shape[..shape.len() - 1];
+    }
+    shape
+}
+
 fn validate_matrix_shape(
     weights: &TensorView<'_>,
     rows: usize,
     cols: usize,
 ) -> Result<(), K3Error> {
-    let shape = weights.shape();
+    let shape = trim_trailing_singleton_dims(weights.shape());
     match shape.len() {
         1 => {
             if rows.checked_mul(cols) != Some(shape[0]) {
@@ -1211,7 +1218,10 @@ fn validate_matrix_shape(
         }
         2 => {
             let (d0, d1) = (shape[0], shape[1]);
-            if !(d0 == rows && d1 == cols || d0 == cols && d1 == rows) {
+            if !(d0 == rows && d1 == cols
+                || d0 == cols && d1 == rows
+                || (d1 == 1 && rows.checked_mul(cols) == Some(d0)))
+            {
                 return Err(K3Error::TensorBoundsError {
                     tensor_name: weights.name().to_owned(),
                     offset: weights.offset(),
@@ -2304,7 +2314,7 @@ impl RepackedWeight {
     ///
     /// Returns [`K3Error::TensorBoundsError`] if the tensor is not 2D or its byte buffer is malformed.
     pub fn repack(weights: &TensorView<'_>) -> Result<Self, K3Error> {
-        let shape = weights.shape();
+        let shape = trim_trailing_singleton_dims(weights.shape());
         if shape.len() != 2 {
             return Err(K3Error::TensorBoundsError {
                 tensor_name: weights.name().to_owned(),
@@ -2313,7 +2323,7 @@ impl RepackedWeight {
                 buffer_len: weights.as_bytes().len(),
                 reason: format!(
                     "RepackedWeight::repack requires a 2D tensor, got {}D",
-                    shape.len()
+                    weights.shape().len()
                 ),
             });
         }
@@ -5202,7 +5212,7 @@ impl PackedNibbleMatrix {
     /// Returns [`K3Error::CapabilityMismatch`] on non-nibble formats or
     /// [`K3Error::TensorBoundsError`] on shape/byte mismatches.
     pub fn repack(weights: &TensorView<'_>) -> Result<Self, K3Error> {
-        let shape = weights.shape();
+        let shape = trim_trailing_singleton_dims(weights.shape());
         if shape.len() != 2 {
             return Err(K3Error::TensorBoundsError {
                 tensor_name: weights.name().to_owned(),
@@ -5211,7 +5221,7 @@ impl PackedNibbleMatrix {
                 buffer_len: weights.as_bytes().len(),
                 reason: format!(
                     "PackedNibbleMatrix::repack requires a 2D tensor, got {}D",
-                    shape.len()
+                    weights.shape().len()
                 ),
             });
         }
@@ -6708,5 +6718,37 @@ mod tests {
             .expect("second quantize_into");
         assert_eq!(reused.as_view().tiles_i8(), owned_view.tiles_i8());
         assert_eq!(reused.as_view().x_scales(), owned_view.x_scales());
+    }
+
+    #[test]
+    fn test_repack_accepts_4d_trailing_singleton_shapes() {
+        let rows = 4_usize;
+        let cols = 8_usize;
+        let w_bytes = vec![0_u8; rows * cols * 4];
+        let shape_4d = [cols, rows, 1, 1];
+        let tv_4d = TensorView::from_bytes(
+            "loop_cond_up.weight",
+            QuantType::F32,
+            &shape_4d,
+            0,
+            &w_bytes,
+        )
+        .expect("4D view");
+        assert!(validate_matrix_shape(&tv_4d, rows, cols).is_ok());
+        assert!(RepackedWeight::repack(&tv_4d).is_ok());
+
+        let flat_shape = [rows * cols, 1, 1, 1];
+        let flat_4d =
+            TensorView::from_bytes("flat.weight", QuantType::F32, &flat_shape, 0, &w_bytes)
+                .expect("flat 4D view");
+        assert!(validate_matrix_shape(&flat_4d, rows, cols).is_ok());
+
+        let bad_bytes = vec![0_u8; rows * cols * 2 * 4];
+        let bad_shape = [cols, rows, 2, 1];
+        let tv_bad =
+            TensorView::from_bytes("bad.weight", QuantType::F32, &bad_shape, 0, &bad_bytes)
+                .expect("bad 4D view");
+        assert!(validate_matrix_shape(&tv_bad, rows, cols).is_err());
+        assert!(RepackedWeight::repack(&tv_bad).is_err());
     }
 }
