@@ -2918,7 +2918,11 @@ pub fn gemv_prequant_group_q8_0(
         }
     }
     #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
-    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+    if specs.len() <= 4
+        && total_rows >= 64
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         let threads = rayon::current_num_threads().max(1);
         let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
         let mut table = [(0_usize, 0_usize, 0_usize, 0_usize, 0_usize, 0_usize); 4];
@@ -3144,7 +3148,11 @@ pub fn gemv_prequant_group_q8k(
         }
     }
     #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
-    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+    if specs.len() <= 4
+        && total_rows >= 64
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         let threads = rayon::current_num_threads().max(1);
         let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
         let mut table = [(
@@ -3399,7 +3407,7 @@ pub fn gemv_swiglu_pair_q8_0(
         }
     }
     #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
-    if rows >= 64 && rayon::current_num_threads() > 1 {
+    if rows >= 64 && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
         let threads = rayon::current_num_threads().max(1);
         let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
         ffn_act
@@ -3596,7 +3604,7 @@ pub fn gemv_swiglu_pair_q8k(
         }
     }
     #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
-    if rows >= 64 && rayon::current_num_threads() > 1 {
+    if rows >= 64 && rayon::current_thread_index().is_some() && rayon::current_num_threads() > 1 {
         let threads = rayon::current_num_threads().max(1);
         let chunk_rows = ((rows.div_ceil(threads * 2)).max(16) + 3) & !3;
         ffn_act
@@ -3766,7 +3774,11 @@ pub fn gemv_multi_input_q8_0_group(
         }
     }
     #[cfg(all(not(miri), not(all(target_os = "macos", target_arch = "aarch64"))))]
-    if specs.len() <= 4 && total_rows >= 64 && rayon::current_num_threads() > 1 {
+    if specs.len() <= 4
+        && total_rows >= 64
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         let threads = rayon::current_num_threads().max(1);
         let chunk_rows = ((total_rows.div_ceil(threads * 2)).max(16) + 3) & !3;
         let mut table = [(

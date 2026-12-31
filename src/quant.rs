@@ -2557,7 +2557,10 @@ fn run_parallel_4row_raw(
     }
 
     #[cfg(not(miri))]
-    if rows >= PARALLEL_MIN_ROWS && rayon::current_num_threads() > 1 {
+    if rows >= PARALLEL_MIN_ROWS
+        && rayon::current_thread_index().is_some()
+        && rayon::current_num_threads() > 1
+    {
         #[cfg(target_arch = "aarch64")]
         let chunk_rows = {
             const AARCH64_MIN_PAR_BYTES: usize = 16_384;

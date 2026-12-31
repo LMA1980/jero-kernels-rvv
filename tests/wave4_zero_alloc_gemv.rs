@@ -14,16 +14,18 @@ use jero_kernels_rvv::{
     BaselineKernel, BlockQ8_0, BlockQ8K, Q4_0_BLOCK_BYTES, Q4_K_M_BLOCK_BYTES, Q5_0_BLOCK_BYTES,
     Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QuantizedActQ8, QuantizedActQ8View,
     RepackedWeight, TQ1_0_BLOCK_BYTES, TQ2_0_BLOCK_BYTES, VectorKernel, argmax_f32, gemm_repacked,
-    gemv_q4_0_q8_0, gemv_q4_0_q8_0_4x, gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_0_q8_0_4x,
-    gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_q8_0_q8_0_4x, gemv_repacked,
-    gemv_repacked_rows, gemv_repacked_view, gemv_repacked_view_rows, gemv_tq1_0_q8_k,
-    gemv_tq2_0_q8_k, mamba2_conv1d_silu_chunk_f32, mamba2_ssd_chunk_scan_f32,
+    gemv_multi_input_q8_0_group, gemv_prequant_group_q8_0, gemv_prequant_group_q8k, gemv_q4_0_q8_0,
+    gemv_q4_0_q8_0_4x, gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_0_q8_0_4x, gemv_q5_k_q8_k,
+    gemv_q6_k_q8_k, gemv_q8_0_q8_0, gemv_q8_0_q8_0_4x, gemv_repacked, gemv_repacked_rows,
+    gemv_repacked_view, gemv_repacked_view_rows, gemv_swiglu_pair_q8_0, gemv_swiglu_pair_q8k,
+    gemv_tq1_0_q8_k, gemv_tq2_0_q8_k, mamba2_conv1d_silu_chunk_f32, mamba2_ssd_chunk_scan_f32,
     mamba2_ssd_intra_chunk_ime_i8, quantize_row_q8_0, quantize_row_q8_0_f32,
     quantize_row_q8_0_in_scope, quantize_row_q8_0_in_scratch, quantize_row_q8_k,
     quantize_row_q8_k_in_scope, quantize_row_q8_k_in_scratch, rwkv_token_shift_lerp_sequence_f32,
-    rwkv7_wkv_delta_rule_sequence_f32, vec_dot_q4_0, vec_dot_q4_0_q8_0, vec_dot_q4_k_q8_k,
-    vec_dot_q5_0, vec_dot_q5_0_q8_0_blocks, vec_dot_q5_k, vec_dot_q5_k_q8_k, vec_dot_q6_k,
-    vec_dot_q6_k_q8_k, vec_dot_q8_0, vec_dot_q8_0_q8_0, vec_dot_tq1_0_q8_k, vec_dot_tq2_0_q8_k,
+    rwkv7_wkv_delta_rule_sequence_f32, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q4_0_q8_0,
+    vec_dot_q4_k_q8_k, vec_dot_q5_0, vec_dot_q5_0_q8_0_blocks, vec_dot_q5_k, vec_dot_q5_k_q8_k,
+    vec_dot_q6_k, vec_dot_q6_k_q8_k, vec_dot_q8_0, vec_dot_q8_0_q8_0, vec_dot_tq1_0_q8_k,
+    vec_dot_tq2_0_q8_k,
 };
 
 struct CountingAllocator;
@@ -420,4 +422,182 @@ fn wave4_scratch_views_and_reusable_quantize_into_perform_zero_heap_allocations(
     assert_eq!(final_q8_0, &ref_q8_0);
     let final_q8_k = quantize_row_q8_k_in_scratch(&input_b, &mut scratch).unwrap();
     assert_eq!(final_q8_k, &ref_q8_k);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies zero-alloc parity across all 7 grouped/half GEMV entrypoints outside and inside a Rayon pool"
+)]
+fn wave4_grouped_gemv_and_half_gemv_perform_zero_heap_allocations_outside_and_inside_pool() {
+    use rayon::prelude::*;
+    use std::sync::Barrier;
+
+    // 64 rows x 256 cols exceeds the 64-row parallel threshold and 80 calls exceed the 63-slot
+    // global `crossbeam_deque::Injector` block boundary when invoked outside a Rayon pool.
+    let rows = 64_usize;
+    let cols = 256_usize;
+    let blocks_32 = cols / 32;
+    let blocks_256 = cols / 256;
+    let iters = 80_usize;
+
+    let input: Vec<f32> = (0..cols)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.0625)
+        .collect();
+    let input_b: Vec<f32> = (0..cols).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+    let mut q8_0 = vec![BlockQ8_0::ZERO; blocks_32];
+    let mut q8_0_b = vec![BlockQ8_0::ZERO; blocks_32];
+    let mut q8_k = vec![BlockQ8K::ZERO; blocks_256];
+    quantize_row_q8_0(&input, &mut q8_0).unwrap();
+    quantize_row_q8_0(&input_b, &mut q8_0_b).unwrap();
+    quantize_row_q8_k(&input, &mut q8_k).unwrap();
+
+    let (w_q4_0, w_q4_k) = build_wave4_q4_weights(rows, cols);
+    let w_q5_k = vec![0x24_u8; rows * blocks_256 * Q5_K_BLOCK_BYTES];
+    let w_q6_k = vec![0x18_u8; rows * blocks_256 * Q6_K_BLOCK_BYTES];
+    let mut w_half = vec![0_u8; rows * cols * 2];
+    for i in 0..(rows * cols) {
+        w_half[i * 2..i * 2 + 2].copy_from_slice(&0x3800_u16.to_le_bytes());
+    }
+    let shape = [cols, rows];
+    let v_fp16 = TensorView::from_bytes("w_f16", QuantType::F16, &shape, 0, &w_half).unwrap();
+    let v_bfloat16 = TensorView::from_bytes("w_bf16", QuantType::BF16, &shape, 0, &w_half).unwrap();
+
+    let run_suite = |o_q8_a: &mut [f32],
+                     o_q8_b: &mut [f32],
+                     o_q4k: &mut [f32],
+                     o_q5k: &mut [f32],
+                     o_q6k: &mut [f32],
+                     o_sw_0: &mut [f32],
+                     o_sw_k: &mut [f32],
+                     o_mi_a: &mut [f32],
+                     o_mi_b: &mut [f32],
+                     o_f16: &mut [f32],
+                     o_bf16: &mut [f32]| {
+        for _ in 0..iters {
+            {
+                let mut specs = [
+                    (&mut *o_q8_a, &w_q4_0[..], rows),
+                    (&mut *o_q8_b, &w_q4_0[..], rows),
+                ];
+                gemv_prequant_group_q8_0(&mut specs, QuantType::Q4_0, &q8_0).unwrap();
+            }
+            {
+                let mut specs = [
+                    (&mut *o_q4k, &w_q4_k[..], rows, QuantType::Q4_K_M),
+                    (&mut *o_q5k, &w_q5_k[..], rows, QuantType::Q5_K),
+                    (&mut *o_q6k, &w_q6_k[..], rows, QuantType::Q6_K),
+                ];
+                gemv_prequant_group_q8k(&mut specs, &q8_k).unwrap();
+            }
+            gemv_swiglu_pair_q8_0(o_sw_0, &w_q4_0, &w_q4_0, rows, QuantType::Q4_0, &q8_0).unwrap();
+            gemv_swiglu_pair_q8k(o_sw_k, &w_q4_k, &w_q4_k, rows, QuantType::Q4_K_M, &q8_k).unwrap();
+            {
+                let mut specs = [
+                    (&mut *o_mi_a, &w_q4_0[..], rows, &q8_0[..]),
+                    (&mut *o_mi_b, &w_q4_0[..], rows, &q8_0_b[..]),
+                ];
+                gemv_multi_input_q8_0_group(&mut specs, QuantType::Q4_0).unwrap();
+            }
+            vec_dot_f16(o_f16, &v_fp16, &input).unwrap();
+            vec_dot_bf16(o_bf16, &v_bfloat16, &input).unwrap();
+        }
+    };
+
+    // Materialize the one-time non-aarch64 256 KiB F16->F32 OnceLock LUT before measuring
+    // per-call GEMV allocations while keeping `rayon::current_thread_index()` unset.
+    std::hint::black_box(jero_kernels_rvv::f16_to_f32_finite_fast(0x3800));
+
+    assert!(
+        rayon::current_thread_index().is_none(),
+        "outer phase must run outside any installed Rayon thread pool"
+    );
+    let mut ref_q8_a = vec![0.0_f32; rows];
+    let mut ref_q8_b = vec![0.0_f32; rows];
+    let mut ref_q4k = vec![0.0_f32; rows];
+    let mut ref_q5k = vec![0.0_f32; rows];
+    let mut ref_q6k = vec![0.0_f32; rows];
+    let mut ref_sw_0 = vec![0.0_f32; rows];
+    let mut ref_sw_k = vec![0.0_f32; rows];
+    let mut ref_mi_a = vec![0.0_f32; rows];
+    let mut ref_mi_b = vec![0.0_f32; rows];
+    let mut ref_fp16 = vec![0.0_f32; rows];
+    let mut ref_bfloat16 = vec![0.0_f32; rows];
+
+    let ((), outside_bytes) = measure_alloc_bytes(|| {
+        run_suite(
+            &mut ref_q8_a,
+            &mut ref_q8_b,
+            &mut ref_q4k,
+            &mut ref_q5k,
+            &mut ref_q6k,
+            &mut ref_sw_0,
+            &mut ref_sw_k,
+            &mut ref_mi_a,
+            &mut ref_mi_b,
+            &mut ref_fp16,
+            &mut ref_bfloat16,
+        );
+    });
+    assert_eq!(
+        outside_bytes, 0,
+        "expected 0 heap allocations outside Rayon pool across {iters} iterations"
+    );
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("build 4-thread rayon pool");
+    let barrier = Barrier::new(4);
+    pool.broadcast(|_| {
+        std::thread::park_timeout(std::time::Duration::ZERO);
+        barrier.wait();
+    });
+    let warm: usize = pool.install(|| (0..256_usize).into_par_iter().map(|i| i + 1).sum());
+    assert_eq!(warm, 256 * 257 / 2);
+
+    let mut par_q8_a = vec![0.0_f32; rows];
+    let mut par_q8_b = vec![0.0_f32; rows];
+    let mut par_q4k = vec![0.0_f32; rows];
+    let mut par_q5k = vec![0.0_f32; rows];
+    let mut par_q6k = vec![0.0_f32; rows];
+    let mut par_sw_0 = vec![0.0_f32; rows];
+    let mut par_sw_k = vec![0.0_f32; rows];
+    let mut par_mi_a = vec![0.0_f32; rows];
+    let mut par_mi_b = vec![0.0_f32; rows];
+    let mut par_fp16 = vec![0.0_f32; rows];
+    let mut par_bfloat16 = vec![0.0_f32; rows];
+
+    let ((), inside_bytes) = pool.install(|| {
+        measure_alloc_bytes(|| {
+            run_suite(
+                &mut par_q8_a,
+                &mut par_q8_b,
+                &mut par_q4k,
+                &mut par_q5k,
+                &mut par_q6k,
+                &mut par_sw_0,
+                &mut par_sw_k,
+                &mut par_mi_a,
+                &mut par_mi_b,
+                &mut par_fp16,
+                &mut par_bfloat16,
+            );
+        })
+    });
+    assert_eq!(
+        inside_bytes, 0,
+        "expected 0 heap allocations inside warmed 4-thread Rayon pool"
+    );
+    assert_eq!(par_q8_a, ref_q8_a);
+    assert_eq!(par_q8_b, ref_q8_b);
+    assert_eq!(par_q4k, ref_q4k);
+    assert_eq!(par_q5k, ref_q5k);
+    assert_eq!(par_q6k, ref_q6k);
+    assert_eq!(par_sw_0, ref_sw_0);
+    assert_eq!(par_sw_k, ref_sw_k);
+    assert_eq!(par_mi_a, ref_mi_a);
+    assert_eq!(par_mi_b, ref_mi_b);
+    assert_eq!(par_fp16, ref_fp16);
+    assert_eq!(par_bfloat16, ref_bfloat16);
 }
