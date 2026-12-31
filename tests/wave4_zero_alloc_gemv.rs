@@ -504,6 +504,10 @@ fn wave4_grouped_gemv_and_half_gemv_perform_zero_heap_allocations_outside_and_in
         }
     };
 
+    // Materialize the one-time non-aarch64 256 KiB F16->F32 OnceLock LUT before measuring
+    // per-call GEMV allocations while keeping `rayon::current_thread_index()` unset.
+    std::hint::black_box(jero_kernels_rvv::f16_to_f32_finite_fast(0x3800));
+
     assert!(
         rayon::current_thread_index().is_none(),
         "outer phase must run outside any installed Rayon thread pool"
